@@ -9,11 +9,14 @@
 //! - Contextual [`StatusBar`] powered by `hints_from_keymap`
 
 use crate::actions::{
-    CreateIdentity, CreateIdentityInput, DeleteIdentity, DeleteIdentityInput, ListIdentities,
+    CreateIdentity, CreateIdentityInput, DeleteIdentity, DeleteIdentityInput, ImportIdentity,
+    ImportIdentityInput, InspectSshConfig, InspectSshConfigInput, ListIdentities,
     ListIdentitiesInput, TestIdentity, TestIdentityInput,
 };
 use crate::config::AppConfig;
-use crate::domain::{AuthCheckResult, IdentityList, RemovedIdentity, SshIdentity, SshService};
+use crate::domain::{
+    AuthCheckResult, IdentityList, RemovedIdentity, SshIdentity, SshInspection, SshService,
+};
 use nyrui::crossterm::event;
 use nyrui::prelude::*;
 use nyrui::ratatui::backend::CrosstermBackend;
@@ -40,6 +43,10 @@ pub enum NyshRoute {
     Identities,
     /// Form view to generate a new SSH key pair and register a `Host` alias.
     Create,
+    /// Form view to import an existing private key into `~/.ssh/config`.
+    Import,
+    /// SSH configuration and untracked-key inspector view.
+    Inspect,
 }
 
 impl NyshRoute {
@@ -50,6 +57,8 @@ impl NyshRoute {
         match self {
             Self::Identities => "identities",
             Self::Create => "create",
+            Self::Import => "import",
+            Self::Inspect => "inspect",
         }
     }
 
@@ -60,6 +69,8 @@ impl NyshRoute {
         match self {
             Self::Identities => "SSH Identities",
             Self::Create => "New SSH Identity",
+            Self::Import => "Import Existing SSH Key",
+            Self::Inspect => "SSH Config & Key Inspector",
         }
     }
 }
@@ -126,6 +137,10 @@ pub enum NyshShortcut {
     OpenPalette,
     /// Navigate to new SSH identity form (`n`).
     CreateNew,
+    /// Navigate to import existing SSH key form (`i`).
+    ImportExisting,
+    /// Navigate to SSH config & key inspector (`v`).
+    InspectConfig,
     /// Copy selected public key to clipboard (`c`).
     CopyPublicKey,
     /// Run `ssh -T` authentication test for selected identity (`t`).
@@ -152,6 +167,8 @@ impl NyshShortcut {
         match self {
             Self::OpenPalette => "Palette",
             Self::CreateNew => "New",
+            Self::ImportExisting => "Import",
+            Self::InspectConfig => "Inspect",
             Self::CopyPublicKey => "Copy PubKey",
             Self::TestAuth => "Test Auth",
             Self::DeleteSelected => "Remove",
@@ -175,6 +192,16 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             KeyScope::View(NyshRoute::Identities.view_scope()),
             "n",
             NyshShortcut::CreateNew,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "i",
+            NyshShortcut::ImportExisting,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "v",
+            NyshShortcut::InspectConfig,
         )
         .bind_in(
             KeyScope::View(NyshRoute::Identities.view_scope()),
@@ -204,6 +231,26 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         .bind_in(
             KeyScope::View(NyshRoute::Create.view_scope()),
             "esc",
+            NyshShortcut::BackToList,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Import.view_scope()),
+            "ctrl+s",
+            NyshShortcut::SubmitForm,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Import.view_scope()),
+            "esc",
+            NyshShortcut::BackToList,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "esc",
+            NyshShortcut::BackToList,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "q",
             NyshShortcut::BackToList,
         )
 }
@@ -513,6 +560,12 @@ pub enum NyshMsg {
     TestFinished(Result<AuthCheckResult, AppError>),
     /// Pushes [`NyshRoute::Create`] onto [`Router`].
     OpenCreateView,
+    /// Pushes [`NyshRoute::Import`] onto [`Router`].
+    OpenImportView,
+    /// Pushes [`NyshRoute::Inspect`] onto [`Router`] and dispatches [`InspectSshConfig`].
+    OpenInspectView,
+    /// Receives [`InspectSshConfig`] completion.
+    InspectLoaded(Result<SshInspection, AppError>),
     /// Navigates back to [`NyshRoute::Identities`].
     BackToList,
     /// Updates create form `alias` field.
@@ -531,6 +584,20 @@ pub enum NyshMsg {
     SubmitCreate,
     /// Receives [`CreateIdentity`] completion.
     CreateFinished(Result<SshIdentity, AppError>),
+    /// Updates import form `alias` field.
+    SetImportAlias(String),
+    /// Updates import form `key_path` field.
+    SetImportKeyPath(String),
+    /// Updates import form `host_name` field.
+    SetImportHostName(String),
+    /// Updates import form `user` field.
+    SetImportUser(String),
+    /// Validates [`FormState<ImportIdentityInput>`] and dispatches [`ImportIdentity`].
+    SubmitImport,
+    /// Receives [`ImportIdentity`] completion.
+    ImportFinished(Result<SshIdentity, AppError>),
+    /// Submits whichever form is active on the current route (`Create` or `Import`).
+    SubmitActiveForm,
     /// Opens focus-trapping alias removal confirmation modal.
     OpenDeleteModal,
     /// Confirms alias removal and dispatches [`DeleteIdentity`].
@@ -570,6 +637,8 @@ pub struct NyshApp {
     identities: Vec<SshIdentity>,
     selected_index: usize,
     form: FormState<CreateIdentityInput>,
+    import_form: FormState<ImportIdentityInput>,
+    inspection: Option<SshInspection>,
     theme_mode: ThemeMode,
     status_message: SharedStr,
     delete_modal: Option<(OverlayId, String)>,
@@ -593,6 +662,8 @@ impl NyshApp {
 
     fn open_command_palette(&mut self, ctx: &mut ComponentContext<Self>) {
         let on_create = ctx.callback(|()| NyshMsg::OpenCreateView);
+        let on_import = ctx.callback(|()| NyshMsg::OpenImportView);
+        let on_inspect = ctx.callback(|()| NyshMsg::OpenInspectView);
         let on_delete = ctx.callback(|()| NyshMsg::OpenDeleteModal);
         let on_test = ctx.callback(|()| NyshMsg::TestSelected);
         let on_copy = ctx.callback(|()| NyshMsg::CopyPublicKey);
@@ -602,6 +673,8 @@ impl NyshApp {
 
         let mut registry = CommandRegistry::new()
             .with_action::<CreateIdentity>("Create SSH Identity", on_create)
+            .with_action::<ImportIdentity>("Import Existing SSH Key", on_import)
+            .with_action::<InspectSshConfig>("Inspect SSH Config & Keys", on_inspect)
             .with_action::<TestIdentity>("Test SSH Authentication", on_test)
             .with_action::<DeleteIdentity>("Remove SSH Config Alias", on_delete)
             .with_action::<ListIdentities>("Refresh SSH Identities", on_refresh)
@@ -626,6 +699,8 @@ impl NyshApp {
         registry.attach_keymap_hints(&self.keymap, |shortcut| match shortcut {
             NyshShortcut::OpenPalette => "palette.open",
             NyshShortcut::CreateNew => CreateIdentity::ID,
+            NyshShortcut::ImportExisting => ImportIdentity::ID,
+            NyshShortcut::InspectConfig => InspectSshConfig::ID,
             NyshShortcut::CopyPublicKey => "identity.copy_pubkey",
             NyshShortcut::TestAuth => TestIdentity::ID,
             NyshShortcut::DeleteSelected => DeleteIdentity::ID,
@@ -944,6 +1019,178 @@ impl NyshApp {
 
         col.into_node()
     }
+
+    fn render_import_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
+        let vals = self.import_form.values();
+        let submit = ctx.callback(|_: String| NyshMsg::SubmitImport);
+
+        let alias_field = self.render_form_field(
+            FormFieldSpec {
+                key: "import-alias",
+                label: "Host Alias:",
+                placeholder: "e.g. github-personal",
+                value: &vals.alias,
+                password: false,
+                error: self.import_form.first_field_error("alias"),
+                on_change: ctx.callback(NyshMsg::SetImportAlias),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+        let key_path_field = self.render_form_field(
+            FormFieldSpec {
+                key: "import-key-path",
+                label: "Private Key Path:",
+                placeholder: "e.g. ~/.ssh/id_ed25519",
+                value: &vals.key_path,
+                password: false,
+                error: self.import_form.first_field_error("key_path"),
+                on_change: ctx.callback(NyshMsg::SetImportKeyPath),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+        let host_field = self.render_form_field(
+            FormFieldSpec {
+                key: "import-hostname",
+                label: "HostName:",
+                placeholder: "github.com",
+                value: &vals.host_name,
+                password: false,
+                error: self.import_form.first_field_error("host_name"),
+                on_change: ctx.callback(NyshMsg::SetImportHostName),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+        let user_field = self.render_form_field(
+            FormFieldSpec {
+                key: "import-user",
+                label: "SSH User:",
+                placeholder: "git",
+                value: &vals.user,
+                password: false,
+                error: None,
+                on_change: ctx.callback(NyshMsg::SetImportUser),
+                on_submit: submit,
+            },
+            theme,
+        );
+
+        let mut col = Column::new()
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(" Import Existing SSH Private Key (Ctrl+S to import, Esc to cancel)")
+                    .style(Style::default().fg(theme.palette.info)),
+            )
+            .child_with(Constraint::Length(3), alias_field)
+            .child_with(Constraint::Length(3), key_path_field)
+            .child_with(Constraint::Length(3), host_field)
+            .child_with(Constraint::Length(2), user_field);
+
+        if let Some(form_err) = self.import_form.form_error() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(" Error: {form_err}"))
+                    .style(Style::default().fg(theme.palette.danger)),
+            );
+        }
+
+        col.into_node()
+    }
+
+    fn render_inspect_view(&self, theme: &Theme) -> UiNode {
+        let Some(report) = &self.inspection else {
+            return TextNode::new(" Loading SSH configuration inspection...")
+                .style(Style::default().fg(theme.palette.fg_muted))
+                .into_node();
+        };
+
+        let mut col = Column::new()
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " SSH Dir: {} | Config: {} ({})",
+                    report.ssh_dir,
+                    report.config_path,
+                    if report.config_exists {
+                        "found"
+                    } else {
+                        "missing"
+                    }
+                ))
+                .style(Style::default().fg(theme.palette.info)),
+            )
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " Configured Aliases ({}) — Esc to return:",
+                    report.identities.len()
+                ))
+                .style(
+                    Style::default()
+                        .fg(theme.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
+
+        if report.identities.is_empty() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new("   (none configured)")
+                    .style(Style::default().fg(theme.palette.fg_muted)),
+            );
+        } else {
+            for item in report.identities.iter().take(6) {
+                let (marker, color, detail) = match &item.issue {
+                    None => ("ok", theme.palette.success, "ready"),
+                    Some(msg) => ("warn", theme.palette.warning, msg.as_str()),
+                };
+                col = col.child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(
+                        "   [{marker}] {} -> {} ({}) — {detail}",
+                        item.alias, item.host_name, item.key_path
+                    ))
+                    .style(Style::default().fg(color)),
+                );
+            }
+        }
+
+        col = col.child_with(
+            Constraint::Length(1),
+            TextNode::new(format!(
+                " Untracked SSH Keys in Directory ({}):",
+                report.untracked_keys.len()
+            ))
+            .style(
+                Style::default()
+                    .fg(theme.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+
+        if report.untracked_keys.is_empty() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new("   (all discovered key pairs are tracked)")
+                    .style(Style::default().fg(theme.palette.fg_muted)),
+            );
+        } else {
+            for key in report.untracked_keys.iter().take(5) {
+                col = col.child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(
+                        "   • {} [{}] {}",
+                        key.key_path, key.key_type, key.fingerprint
+                    ))
+                    .style(Style::default().fg(theme.palette.fg_primary)),
+                );
+            }
+        }
+
+        col.into_node()
+    }
 }
 
 impl Component for NyshApp {
@@ -962,6 +1209,10 @@ impl Component for NyshApp {
                 "passphrase",
             ]);
 
+        let import_form = FormState::new(ImportIdentityInput::default())
+            .with_trigger(ValidationTrigger::OnSubmit)
+            .with_fields(&["alias", "key_path", "host_name", "user"]);
+
         props.status.route.set(NyshRoute::Identities);
         props.status.theme_mode.set(props.initial_theme);
         props.status.should_quit.set(false);
@@ -972,6 +1223,8 @@ impl Component for NyshApp {
             identities: props.initial_identities.clone(),
             selected_index: 0,
             form,
+            import_form,
+            inspection: None,
             theme_mode: props.initial_theme,
             status_message: SharedStr::Static("Ready"),
             delete_modal: None,
@@ -1074,6 +1327,36 @@ impl Component for NyshApp {
                 self.status_message = SharedStr::Static("Creating new SSH identity");
                 ShouldRender::Yes
             }
+            NyshMsg::OpenImportView => {
+                self.import_form.reset();
+                let _ = self.router.push(NyshRoute::Import);
+                self.status.route.set(*self.router.current());
+                self.status_message = SharedStr::Static("Importing existing SSH key");
+                ShouldRender::Yes
+            }
+            NyshMsg::OpenInspectView => {
+                let _ = self.router.push(NyshRoute::Inspect);
+                self.status.route.set(*self.router.current());
+                drop(
+                    ctx.dispatch::<InspectSshConfig>(InspectSshConfigInput, NyshMsg::InspectLoaded),
+                );
+                self.status_message = SharedStr::Static("Inspecting SSH config & keys...");
+                ShouldRender::Yes
+            }
+            NyshMsg::InspectLoaded(Ok(report)) => {
+                let msg = format!(
+                    "Inspected {} aliases, {} untracked keys",
+                    report.identities.len(),
+                    report.untracked_keys.len()
+                );
+                self.inspection = Some(report);
+                self.status_message = SharedStr::from(msg);
+                ShouldRender::Yes
+            }
+            NyshMsg::InspectLoaded(Err(err)) => {
+                self.status_message = SharedStr::from(format!("Inspect failed: {err}"));
+                ShouldRender::Yes
+            }
             NyshMsg::BackToList => {
                 if *self.router.current() != NyshRoute::Identities {
                     if self.router.back().is_unchanged() {
@@ -1146,6 +1429,67 @@ impl Component for NyshApp {
                 self.status_message = SharedStr::from(format!("Create failed: {err}"));
                 ShouldRender::Yes
             }
+            NyshMsg::SetImportAlias(val) => {
+                self.import_form
+                    .set_field("alias", |v| &v.alias, |v| &mut v.alias, val);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetImportKeyPath(val) => {
+                self.import_form
+                    .set_field("key_path", |v| &v.key_path, |v| &mut v.key_path, val);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetImportHostName(val) => {
+                self.import_form.set_field(
+                    "host_name",
+                    |v| &v.host_name,
+                    |v| &mut v.host_name,
+                    val,
+                );
+                ShouldRender::Yes
+            }
+            NyshMsg::SetImportUser(val) => {
+                self.import_form
+                    .set_field("user", |v| &v.user, |v| &mut v.user, val);
+                ShouldRender::Yes
+            }
+            NyshMsg::SubmitImport => match self.import_form.submit() {
+                Ok(valid) => {
+                    let input = valid.clone();
+                    drop(ctx.dispatch::<ImportIdentity>(input, NyshMsg::ImportFinished));
+                    self.status_message = SharedStr::Static("Importing SSH key...");
+                    ShouldRender::Yes
+                }
+                Err(_) => {
+                    self.status_message =
+                        SharedStr::Static("Fix validation errors before importing key");
+                    ShouldRender::Yes
+                }
+            },
+            NyshMsg::ImportFinished(Ok(imported)) => {
+                self.import_form.reset();
+                let _ = self.router.replace(NyshRoute::Identities);
+                self.status.route.set(*self.router.current());
+                self.status_message = SharedStr::from(format!("Imported `{}`", imported.alias));
+                drop(ctx.dispatch::<ListIdentities>(
+                    ListIdentitiesInput { host: None },
+                    NyshMsg::ListLoaded,
+                ));
+                ShouldRender::Yes
+            }
+            NyshMsg::ImportFinished(Err(err)) => {
+                if !self.import_form.apply_app_error(&err) {
+                    self.import_form
+                        .set_form_error(Some(SharedStr::from(err.to_string())));
+                }
+                self.status_message = SharedStr::from(format!("Import failed: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::SubmitActiveForm => match *self.router.current() {
+                NyshRoute::Create => self.update(NyshMsg::SubmitCreate, ctx),
+                NyshRoute::Import => self.update(NyshMsg::SubmitImport, ctx),
+                NyshRoute::Identities | NyshRoute::Inspect => ShouldRender::No,
+            },
             NyshMsg::OpenDeleteModal => {
                 self.open_delete_confirmation(ctx);
                 ShouldRender::Yes
@@ -1224,13 +1568,15 @@ impl Component for NyshApp {
         let body = match active_route {
             NyshRoute::Identities => self.render_identities_view(ctx, &theme),
             NyshRoute::Create => self.render_create_view(ctx, &theme),
+            NyshRoute::Import => self.render_import_view(ctx, &theme),
+            NyshRoute::Inspect => self.render_inspect_view(&theme),
         };
 
         let resolve_ctx = KeyResolveContext {
             active_view: Some(active_route.view_scope()),
             has_overlay: false,
             has_component: false,
-            is_editing_text: active_route == NyshRoute::Create,
+            is_editing_text: matches!(active_route, NyshRoute::Create | NyshRoute::Import),
         };
 
         let status = StatusBar::new()
@@ -1392,11 +1738,13 @@ impl NyshTuiDriver {
                 let msg = match shortcut {
                     NyshShortcut::OpenPalette => NyshMsg::OpenPalette,
                     NyshShortcut::CreateNew => NyshMsg::OpenCreateView,
+                    NyshShortcut::ImportExisting => NyshMsg::OpenImportView,
+                    NyshShortcut::InspectConfig => NyshMsg::OpenInspectView,
                     NyshShortcut::CopyPublicKey => NyshMsg::CopyPublicKey,
                     NyshShortcut::TestAuth => NyshMsg::TestSelected,
                     NyshShortcut::DeleteSelected => NyshMsg::OpenDeleteModal,
                     NyshShortcut::ToggleTheme => NyshMsg::ToggleTheme,
-                    NyshShortcut::SubmitForm => NyshMsg::SubmitCreate,
+                    NyshShortcut::SubmitForm => NyshMsg::SubmitActiveForm,
                     NyshShortcut::BackToList => NyshMsg::BackToList,
                     NyshShortcut::RequestQuit => NyshMsg::OpenQuitModal,
                     NyshShortcut::ForceQuit => NyshMsg::Quit,
