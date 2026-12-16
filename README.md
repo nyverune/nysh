@@ -74,6 +74,24 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 - Additional Git workflows based on real-world usage.
 - Support for more advanced identity and repository management.
 
+## Installation
+
+### From crates.io
+
+```bash
+cargo install nysh
+```
+
+### Prebuilt Binaries
+
+Install the precompiled binary with [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+
+```bash
+cargo binstall nysh
+```
+
+Or download an archive directly from [GitHub Releases](https://github.com/nyverune/nysh/releases) (`x86_64`/`aarch64` Linux, Intel/Apple Silicon macOS, and `x86_64` Windows) and verify its SHA-256 hash against `checksums.txt`.
+
 ## CLI & TUI
 
 Nysh is built on **[`nyrui`](https://github.com/nyverune/nyrui)** around a shared `#[action]` core powering two interfaces:
