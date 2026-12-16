@@ -8,15 +8,37 @@
 //!   and runtime Nyverune/Light theme switching
 
 use nyrui::prelude::*;
+use nysh::build_application_with_policy;
 use nysh::config::{AppConfig, ConfigStore, load_config_from, save_config};
 use nysh::domain::{
     AuthStatus, SshService, classify_ssh_auth_output, parse_ssh_config, remove_host_block,
 };
 use nysh::git::{
-    GitService, RemoteProtocol, infer_repo_dir_name, parse_remote_url, rewrite_remote_url,
+    GitService, RemoteProtocol, detect_identity_from_url, infer_repo_dir_name, parse_remote_url,
+    rewrite_remote_url,
+};
+use nysh::prompt::{
+    CliPromptPolicy, prompt_confirm_assign, prompt_missing_authorship, prompt_select_identity,
 };
 use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode};
-use nysh::{build_application, build_application_with_git};
+use std::io::Cursor;
+
+fn build_application(config: AppConfig, service: SshService) -> Application {
+    build_application_with_policy(
+        config,
+        service,
+        GitService::from_current_dir(),
+        CliPromptPolicy::new(false),
+    )
+}
+
+fn build_application_with_git(
+    config: AppConfig,
+    service: SshService,
+    git: GitService,
+) -> Application {
+    build_application_with_policy(config, service, git, CliPromptPolicy::new(false))
+}
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -643,7 +665,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("v0.2.0"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("v0.2.1"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
     assert!(
@@ -673,7 +695,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         "top outer margin should be blank:\n{snapshot}"
     );
     assert!(
-        lines[1].contains("Nysh") && lines[1].contains("v0.2.0"),
+        lines[1].contains("Nysh") && lines[1].contains("v0.2.1"),
         "main panel top border should carry title and version:\n{snapshot}"
     );
     let bottom_hints_row = lines[lines.len() - 3];
@@ -1710,5 +1732,187 @@ async fn tui_clone_view_validates_previews_and_clones_with_authorship() {
     assert_eq!(
         read_git_value(&cloned_dir, &["config", "--local", "--get", "user.email"]),
         "personal@nyverune.dev"
+    );
+}
+
+#[test]
+fn prompts_select_default_identity_authorship_and_assign_confirmation() {
+    let env = TempSshEnv::new("prompt_unit");
+    env.seed_identity(
+        "nyverune",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestNyv nyverune@proton.me",
+    );
+    env.seed_identity(
+        "work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWork dev@company.com",
+    );
+    let identities = env.service().list(None).expect("list identities");
+
+    assert_eq!(
+        detect_identity_from_url("git@nyverune:nyverune/nysh.git", &identities).as_deref(),
+        Some("nyverune")
+    );
+    assert_eq!(
+        detect_identity_from_url("git@github.com:nyverune/nysh.git", &identities),
+        None
+    );
+
+    // Select 2nd identity and confirm saving as default with empty Enter
+    let mut reader = Cursor::new(b"2\n\n".as_slice());
+    let mut out = Vec::new();
+    let (chosen, save_default) =
+        prompt_select_identity(&identities, true, &mut reader, &mut out).expect("select identity");
+    assert_eq!(chosen, "work");
+    assert!(save_default);
+    let prompt_text = String::from_utf8_lossy(&out);
+    assert!(prompt_text.contains("nyverune@proton.me"), "{prompt_text}");
+    assert!(prompt_text.contains("dev@company.com"), "{prompt_text}");
+
+    // Prompt missing authorship: enter custom name, accept default .pub email with Enter
+    let mut reader = Cursor::new(b"Angel Chavez\n\n".as_slice());
+    let mut out = Vec::new();
+    let (name, email) = prompt_missing_authorship(
+        "work",
+        None,
+        None,
+        &identities[1].suggested_git_name(),
+        identities[1].public_key_email().as_deref(),
+        &mut reader,
+        &mut out,
+    )
+    .expect("prompt authorship");
+    assert_eq!(name.as_deref(), Some("Angel Chavez"));
+    assert_eq!(email.as_deref(), Some("dev@company.com"));
+
+    // Confirm remote assignment with `s` (Spanish "sí")
+    let repo_dir = env.init_git_repo("confirm-repo", Some("https://github.com/nyverune/demo.git"));
+    let git = GitService::with_working_dir(&repo_dir);
+    let plan = git
+        .plan_assign(
+            None,
+            "origin",
+            "nyverune",
+            true,
+            &env.service(),
+            &env.config(),
+        )
+        .expect("plan assign");
+    assert_eq!(plan.proposed_git_name.as_deref(), Some("nyverune"));
+    assert_eq!(
+        plan.proposed_git_email.as_deref(),
+        Some("nyverune@proton.me")
+    );
+
+    let mut reader = Cursor::new(b"s\n".as_slice());
+    let mut out = Vec::new();
+    assert!(prompt_confirm_assign(&plan, &mut reader, &mut out).expect("confirm"));
+}
+
+#[tokio::test]
+async fn cli_clone_auto_derives_authorship_from_pubkey_supports_positional_dir_and_url_alias() {
+    let env = TempSshEnv::new("cli_clone_auto");
+    env.seed_identity(
+        "nyverune",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestNyv nyverune@proton.me",
+    );
+
+    let bare_repo = env.init_bare_repo_with_commit("auto");
+    let workspace = env.dir.join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let bare_str = bare_repo.to_string_lossy().into_owned();
+
+    let git = GitService::with_working_dir(&workspace).with_git_config(
+        format!("url.{bare_str}.insteadOf"),
+        "git@nyverune:nyverune/auto.git",
+    );
+
+    // Clone with NO default_identity, NO --identity, NO config.toml profile, and POSITIONAL dir:
+    // auto-detects `nyverune` from URL host and configures local user.name/user.email from .pub!
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(env.config(), env.service(), git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "table",
+                "clone",
+                "git@nyverune:nyverune/auto.git",
+                "auto-dir",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let auto_dir = workspace.join("auto-dir");
+    assert!(auto_dir.join("README.md").exists());
+    assert_eq!(
+        read_git_value(&auto_dir, &["remote", "get-url", "origin"]),
+        "git@nyverune:nyverune/auto.git"
+    );
+    assert_eq!(
+        read_git_value(&auto_dir, &["config", "--local", "--get", "user.name"]),
+        "nyverune"
+    );
+    assert_eq!(
+        read_git_value(&auto_dir, &["config", "--local", "--get", "user.email"]),
+        "nyverune@proton.me"
+    );
+
+    // Explicit --git-name / --git-email override persists into config.toml and applies locally
+    let cfg = env.config();
+    let cfg_path = cfg.config_path.clone();
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git)
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "clone",
+                "https://github.com/nyverune/auto.git",
+                "custom-dir",
+                "--identity",
+                "nyverune",
+                "--git-name",
+                "Nyverune Custom",
+                "--git-email",
+                "custom@nyverune.dev",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let custom_dir = workspace.join("custom-dir");
+    assert_eq!(
+        read_git_value(&custom_dir, &["config", "--local", "--get", "user.name"]),
+        "Nyverune Custom"
+    );
+    assert_eq!(
+        read_git_value(&custom_dir, &["config", "--local", "--get", "user.email"]),
+        "custom@nyverune.dev"
+    );
+    let saved = load_config_from(&cfg_path);
+    let saved_profile = saved.identity_profile("nyverune").expect("saved profile");
+    assert_eq!(saved_profile.git_name.as_deref(), Some("Nyverune Custom"));
+    assert_eq!(
+        saved_profile.git_email.as_deref(),
+        Some("custom@nyverune.dev")
     );
 }
