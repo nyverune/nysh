@@ -122,6 +122,59 @@ pub struct SshIdentity {
     pub auth_status: AuthStatus,
 }
 
+impl SshIdentity {
+    /// Extracts an email address from the comment field of `<IdentityFile>.pub`, if present.
+    ///
+    /// For example, `"ssh-ed25519 AAAA... nyverune@proton.me"` yields `Some("nyverune@proton.me")`.
+    #[must_use]
+    pub fn public_key_email(&self) -> Option<String> {
+        let mut parts = self.public_key.split_whitespace();
+        let _key_type = parts.next()?;
+        let _key_body = parts.next()?;
+        for token in parts {
+            let candidate = token.trim_matches(|c| matches!(c, '<' | '>' | ',' | ';'));
+            if candidate.contains('@') && candidate.contains('.') && !candidate.starts_with('@') {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    /// Derives a sensible fallback Git `user.name` suggestion from this identity's alias
+    /// (or its `.pub` key email local-part).
+    #[must_use]
+    pub fn suggested_git_name(&self) -> String {
+        let raw = self.alias.trim();
+        for prefix in [
+            "github-",
+            "github_",
+            "gitlab-",
+            "gitlab_",
+            "bitbucket-",
+            "bitbucket_",
+            "git-",
+            "git_",
+        ] {
+            if let Some(rest) = raw
+                .strip_prefix(prefix)
+                .filter(|rest| !rest.trim().is_empty())
+            {
+                return rest.to_string();
+            }
+        }
+        if !raw.is_empty() {
+            return raw.to_string();
+        }
+        if let Some(email) = self.public_key_email()
+            && let Some((local, _)) = email.split_once('@')
+            && !local.is_empty()
+        {
+            return local.to_string();
+        }
+        String::from("git")
+    }
+}
+
 /// Output returned by `default` when inspecting or updating `ssh.default_identity`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DefaultIdentityInfo {

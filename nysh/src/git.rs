@@ -95,7 +95,7 @@ pub fn parse_remote_url(raw: &str) -> ParsedRemoteUrl {
                 user,
                 host,
                 port: None,
-                repo_path: right.trim_start_matches('/').to_string(),
+                repo_path: right.trim_matches('/').to_string(),
             };
         }
     }
@@ -141,8 +141,56 @@ fn parse_scheme_url(raw: &str, protocol: RemoteProtocol, after_scheme: &str) -> 
         user,
         host,
         port,
-        repo_path: path.trim_start_matches('/').to_string(),
+        repo_path: path.trim_matches('/').to_string(),
     }
+}
+
+/// Returns the matching configured SSH alias if `raw_url` already uses a configured
+/// `Host` alias as its SSH host (e.g. `git@nyverune:nyverune/nysh.git`).
+#[must_use]
+pub fn detect_identity_from_url(raw_url: &str, identities: &[SshIdentity]) -> Option<String> {
+    let parsed = parse_remote_url(raw_url);
+    if !matches!(
+        parsed.protocol,
+        RemoteProtocol::SshScp | RemoteProtocol::SshUrl
+    ) {
+        return None;
+    }
+    let host = parsed.host.as_deref()?;
+    identities
+        .iter()
+        .find(|id| id.alias == host)
+        .map(|id| id.alias.clone())
+}
+
+/// Resolves the `(git_name, git_email)` to apply locally for `identity`, using:
+/// 1. Explicit overrides (`explicit_name` / `explicit_email`),
+/// 2. Persisted `[identities.<alias>]` profile in `config.toml`,
+/// 3. Fallback derived from `<IdentityFile>.pub` email comment and alias.
+#[must_use]
+pub fn resolve_identity_authorship(
+    identity: &SshIdentity,
+    config: &AppConfig,
+    explicit_name: Option<&str>,
+    explicit_email: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let profile = config.identity_profile(&identity.alias);
+
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| profile.and_then(|p| p.git_name.clone()))
+        .or_else(|| Some(identity.suggested_git_name()));
+
+    let email = explicit_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| profile.and_then(|p| p.git_email.clone()))
+        .or_else(|| identity.public_key_email());
+
+    (name, email)
 }
 
 /// Rewrites a Git remote URL to use `target_alias` as its SSH host alias.
@@ -927,16 +975,10 @@ impl GitService {
         let url_changed = proposed_url != current_url;
 
         let authorship = self.read_authorship(&repo_root);
-        let profile = config.identity_profile(&identity.alias);
-        let proposed_git_name = if apply_authorship {
-            profile.and_then(|p| p.git_name.clone())
+        let (proposed_git_name, proposed_git_email) = if apply_authorship {
+            resolve_identity_authorship(&identity, config, None, None)
         } else {
-            None
-        };
-        let proposed_git_email = if apply_authorship {
-            profile.and_then(|p| p.git_email.clone())
-        } else {
-            None
+            (None, None)
         };
 
         let name_changed = proposed_git_name
@@ -1018,36 +1060,43 @@ impl GitService {
         Ok(())
     }
 
-    /// Clones a Git repository using `identity` (or `config.default_identity()` when omitted),
-    /// rewriting the SSH host to the selected alias and automatically configuring local
-    /// `git config user.name` and `user.email` from the identity's profile.
+    /// Clones a Git repository using `identity` (or the URL's SSH alias / `config.default_identity()`
+    /// when omitted), rewriting the SSH host to the selected alias and automatically configuring
+    /// local `git config user.name` and `user.email`.
+    #[allow(clippy::too_many_arguments)]
     pub fn clone_repo(
         &self,
         url: &str,
         identity: Option<&str>,
         destination: Option<&Path>,
+        explicit_git_name: Option<&str>,
+        explicit_git_email: Option<&str>,
         ssh: &SshService,
         config: &AppConfig,
     ) -> Result<CloneRepoResult, AppError> {
+        let identities = ssh.list(None)?;
+
         let (resolved_alias, used_default_identity) = match identity
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             Some(explicit) => (explicit.to_string(), false),
-            None => match config.default_identity() {
-                Some(default_id) => (default_id.to_string(), true),
-                None => {
-                    let mut errs = ValidationErrors::new();
-                    errs.add(
-                        "identity",
-                        "No SSH identity specified and no `default_identity` is configured in config.toml (pass `--identity <alias>` or run `nysh default <alias>`)",
-                    );
-                    return Err(AppError::validation(errs));
-                }
+            None => match detect_identity_from_url(url, &identities) {
+                Some(from_url) => (from_url, false),
+                None => match config.default_identity() {
+                    Some(default_id) => (default_id.to_string(), true),
+                    None => {
+                        let mut errs = ValidationErrors::new();
+                        errs.add(
+                                "identity",
+                                "No SSH identity specified and no `default_identity` is configured in config.toml (pass `--identity <alias>` or run `nysh default <alias>`)",
+                            );
+                        return Err(AppError::validation(errs));
+                    }
+                },
             },
         };
 
-        let identities = ssh.list(None)?;
         let Some(selected) = identities.into_iter().find(|id| id.alias == resolved_alias) else {
             return Err(AppError::not_found(format!(
                 "SSH host alias `{resolved_alias}` not found in {}",
@@ -1066,7 +1115,7 @@ impl GitService {
                     let mut errs = ValidationErrors::new();
                     errs.add(
                         "destination",
-                        "Could not infer destination directory name from URL; pass `--destination <dir>`",
+                        "Could not infer destination directory name from URL; pass a destination path",
                     );
                     AppError::validation(errs)
                 })?;
@@ -1104,9 +1153,8 @@ impl GitService {
             )));
         }
 
-        let profile = config.identity_profile(&selected.alias);
-        let configured_git_name = profile.and_then(|p| p.git_name.clone());
-        let configured_git_email = profile.and_then(|p| p.git_email.clone());
+        let (configured_git_name, configured_git_email) =
+            resolve_identity_authorship(&selected, config, explicit_git_name, explicit_git_email);
 
         if let Some(name) = &configured_git_name {
             self.set_local_git_config(&dest_path, "user.name", name)?;
@@ -1129,7 +1177,7 @@ impl GitService {
 
 fn build_git_ssh_command(ssh_config_path: &Path) -> String {
     let escaped = ssh_config_path.display().to_string().replace('\'', "'\\''");
-    format!("ssh -F '{escaped}' -o IdentitiesOnly=yes")
+    format!("ssh -F '{escaped}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new")
 }
 
 fn check_authorship_diagnostics(
