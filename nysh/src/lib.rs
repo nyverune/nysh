@@ -1,0 +1,4 @@
+//! **Nysh** — Dual-interface (TUI + CLI) SSH identity manager built with [`nyrui`].
+
+pub mod config;
+pub mod domain;

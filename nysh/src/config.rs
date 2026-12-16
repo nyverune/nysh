@@ -72,13 +72,55 @@ impl Default for ThemePalette {
     }
 }
 
+impl ThemePalette {
+    /// Converts this Nyverune palette into a [`nyrui::prelude::Theme`].
+    #[must_use]
+    pub fn to_nyrui_theme(&self) -> nyrui::prelude::Theme {
+        use nyrui::ratatui::style::Color as NyruiColor;
+
+        let map = |c: Color| match c {
+            Color::Rgb(r, g, b) => NyruiColor::Rgb(r, g, b),
+            _ => NyruiColor::Reset,
+        };
+
+        let mut palette = nyrui::prelude::SemanticPalette::dark();
+        palette.bg_primary = map(self.bg);
+        palette.bg_surface = NyruiColor::Rgb(24, 18, 36); // #181224
+        palette.bg_elevated = NyruiColor::Rgb(33, 24, 43); // #21182B
+        palette.fg_primary = map(self.fg);
+        palette.fg_muted = map(self.muted);
+        palette.accent = map(self.accent);
+        palette.selection = map(self.selection);
+        palette.border = NyruiColor::Rgb(46, 34, 66); // #2E2242
+        palette.border_focused = map(self.accent);
+        palette.success = map(self.success);
+        palette.warning = map(self.warning);
+        palette.danger = map(self.error);
+        palette.info = map(self.info);
+
+        nyrui::prelude::Theme::from_palette(palette)
+    }
+}
+
+/// Returns the default user `~/.ssh/config` path.
+#[must_use]
+pub fn default_ssh_config_path() -> String {
+    home::home_dir()
+        .map(|h| h.join(".ssh").join("config"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".ssh/config"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     #[serde(skip)]
     pub app_name: String,
 
+    #[serde(default)]
     pub theme: ThemePalette,
 
+    #[serde(default = "default_ssh_config_path")]
     pub ssh_config: String,
 
     #[serde(skip)]
@@ -90,8 +132,8 @@ impl Default for AppConfig {
         Self {
             app_name: "Nysh".to_string(),
             theme: ThemePalette::default(),
-            ssh_config: "/root/.ssh/config".to_string(),
-            version: "0.0.0".to_string(),
+            ssh_config: default_ssh_config_path(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 }
@@ -105,7 +147,12 @@ pub fn load_config() -> AppConfig {
 
         if let Ok(content) = fs::read_to_string(&config_path) {
             match toml::from_str::<AppConfig>(&content) {
-                Ok(load_config) => config.theme = load_config.theme,
+                Ok(loaded) => {
+                    config.theme = loaded.theme;
+                    if !loaded.ssh_config.trim().is_empty() {
+                        config.ssh_config = loaded.ssh_config;
+                    }
+                }
                 Err(e) => eprintln!(
                     "Config parse error {}: {}. Using defaults.",
                     config_path.display(),
@@ -113,8 +160,6 @@ pub fn load_config() -> AppConfig {
                 ),
             }
         }
-    } else {
-        eprintln!("No system config directory found.");
     }
 
     config
