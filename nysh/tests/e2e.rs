@@ -753,3 +753,61 @@ async fn tui_import_and_inspect_routes_work_end_to_end() {
         "snapshot:\n{after}"
     );
 }
+
+#[tokio::test]
+async fn tui_arrow_keys_navigate_datatable_and_forms_immediately_on_boot() {
+    let env = TempSshEnv::new("tui_arrows");
+    env.seed_identity(
+        "github-first",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestFirst first@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-second",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestSecond second@nyverune.dev",
+    );
+    env.seed_identity(
+        "gitlab-third",
+        "gitlab.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestThird third@nyverune.dev",
+    );
+
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // Without pressing Tab, DataTable must already have focus on boot.
+    assert!(driver.runtime.active_focus().is_some());
+    let snap0 = driver.render_snapshot(100, 22).expect("snap0");
+    assert!(snap0.contains("Details: github-first"), "snap0:\n{snap0}");
+
+    // Down arrow moves to second identity
+    driver.dispatch_event(&key(KeyCode::Down));
+    let snap1 = driver.render_snapshot(100, 22).expect("snap1");
+    assert!(snap1.contains("Details: github-second"), "snap1:\n{snap1}");
+
+    // Down arrow again moves to third identity
+    driver.dispatch_event(&key(KeyCode::Down));
+    let snap2 = driver.render_snapshot(100, 22).expect("snap2");
+    assert!(snap2.contains("Details: gitlab-third"), "snap2:\n{snap2}");
+
+    // Up arrow moves back to second identity
+    driver.dispatch_event(&key(KeyCode::Up));
+    let snap3 = driver.render_snapshot(100, 22).expect("snap3");
+    assert!(snap3.contains("Details: github-second"), "snap3:\n{snap3}");
+
+    // Navigating to Create view auto-focuses the first TextInput, and Down/Up switch fields
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    assert_eq!(driver.current_route(), NyshRoute::Create);
+    let first_input = driver.runtime.active_focus();
+    assert!(first_input.is_some());
+
+    driver.dispatch_event(&key(KeyCode::Down));
+    let second_input = driver.runtime.active_focus();
+    assert!(second_input.is_some());
+    assert_ne!(second_input, first_input);
+
+    driver.dispatch_event(&key(KeyCode::Up));
+    assert_eq!(driver.runtime.active_focus(), first_input);
+}

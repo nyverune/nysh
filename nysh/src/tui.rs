@@ -1658,12 +1658,23 @@ impl NyshTuiDriver {
         let root = runtime.mount_root(desc);
         runtime.flush();
 
-        Self {
+        let mut driver = Self {
             runtime,
             root,
             status,
             keymap: build_keymap(),
             renderer: RatatuiRenderer::new(),
+        };
+        driver.ensure_focus();
+        driver
+    }
+
+    /// Ensures the active route's primary focusable widget (`DataTable` or first `TextInput`)
+    /// holds keyboard focus whenever no overlay is active and focus is unset.
+    pub fn ensure_focus(&mut self) {
+        if self.runtime.overlays.is_empty() && self.runtime.active_focus().is_none() {
+            let _ = self.runtime.focus_next();
+            self.runtime.flush();
         }
     }
 
@@ -1692,12 +1703,14 @@ impl NyshTuiDriver {
     pub fn send_msg(&mut self, msg: NyshMsg) {
         self.runtime.send_message(self.root, msg);
         self.runtime.flush();
+        self.ensure_focus();
     }
 
     /// Processes completed async `ctx.dispatch` messages and flushes reconciliation.
     pub fn drain_async(&mut self) -> usize {
         let processed = self.runtime.process_async_messages();
         self.runtime.flush();
+        self.ensure_focus();
         processed
     }
 
@@ -1711,11 +1724,20 @@ impl NyshTuiDriver {
 
     /// Routes a [`UiEvent`] through active overlays, scoped [`Keymap`], or widget tree.
     pub fn dispatch_event(&mut self, event: &UiEvent) {
+        if let UiEvent::Key(key_ev) = event
+            && matches!(key_ev.kind, nyrui::core::events::KeyEventKind::Release)
+        {
+            return;
+        }
+
         if !self.runtime.overlays.is_empty() {
             let _ = self.runtime.handle_event(self.root, event);
             self.runtime.flush();
+            self.ensure_focus();
             return;
         }
+
+        self.ensure_focus();
 
         if let UiEvent::Key(key_ev) = event {
             let active_route = self.current_route();
@@ -1752,10 +1774,27 @@ impl NyshTuiDriver {
                 self.send_msg(msg);
                 return;
             }
+
+            if matches!(active_route, NyshRoute::Create | NyshRoute::Import) {
+                match key_ev.code {
+                    KeyCode::Down => {
+                        let _ = self.runtime.focus_next();
+                        self.runtime.flush();
+                        return;
+                    }
+                    KeyCode::Up => {
+                        let _ = self.runtime.focus_prev();
+                        self.runtime.flush();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         let _ = self.runtime.handle_event(self.root, event);
         self.runtime.flush();
+        self.ensure_focus();
     }
 
     /// Renders the full UI tree and overlays into an offscreen Ratatui [`Buffer`].
