@@ -1206,6 +1206,12 @@ impl NyshApp {
                 ),
             );
 
+        let format_rel_key = |raw: &str| -> String {
+            std::path::Path::new(raw)
+                .strip_prefix(&report.ssh_dir)
+                .map_or_else(|_| raw.to_string(), |rel| rel.display().to_string())
+        };
+
         if report.identities.is_empty() {
             col = col.child_with(
                 Constraint::Length(1),
@@ -1222,7 +1228,9 @@ impl NyshApp {
                     Constraint::Length(1),
                     TextNode::new(format!(
                         "   [{marker}] {} -> {} ({}) — {detail}",
-                        item.alias, item.host_name, item.key_path
+                        item.alias,
+                        item.host_name,
+                        format_rel_key(&item.key_path)
                     ))
                     .style(Style::default().fg(color)),
                 );
@@ -1254,7 +1262,9 @@ impl NyshApp {
                     Constraint::Length(1),
                     TextNode::new(format!(
                         "   • {} [{}] {}",
-                        key.key_path, key.key_type, key.fingerprint
+                        format_rel_key(&key.key_path),
+                        key.key_type,
+                        key.fingerprint
                     ))
                     .style(Style::default().fg(theme.palette.fg_primary)),
                 );
