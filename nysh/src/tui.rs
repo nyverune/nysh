@@ -15,15 +15,16 @@ use crate::actions::{
 };
 use crate::config::AppConfig;
 use crate::domain::{
-    AuthCheckResult, IdentityList, RemovedIdentity, SshIdentity, SshInspection, SshService,
+    AuthCheckResult, AuthStatus, IdentityList, RemovedIdentity, SshIdentity, SshInspection,
+    SshService,
 };
 use nyrui::crossterm::event;
 use nyrui::prelude::*;
+use nyrui::ratatui::Terminal;
 use nyrui::ratatui::backend::CrosstermBackend;
 use nyrui::ratatui::buffer::Buffer;
+use nyrui::ratatui::layout::Flex;
 use nyrui::ratatui::style::{Modifier, Style};
-use nyrui::ratatui::widgets::{Block, Borders, Paragraph};
-use nyrui::ratatui::{Frame, Terminal};
 use std::cell::Cell;
 use std::io;
 use std::process::ExitCode;
@@ -352,7 +353,7 @@ impl Component for ModalButtonComponent {
         };
         TextNode::new(text)
             .style(style)
-            .constraint(Constraint::Length(22))
+            .constraint(Constraint::Length(20))
             .into_node()
     }
 }
@@ -367,7 +368,7 @@ fn modal_button(label: &'static str, danger: bool, on_press: Callback<()>) -> Ui
         NodeKey::Explicit(Key::from(label)),
     );
     desc.focus.focusable = Some(true);
-    desc.constraint = Some(Constraint::Length(22));
+    desc.constraint = Some(Constraint::Length(20));
     UiNode::Component(desc)
 }
 
@@ -443,45 +444,36 @@ impl Component for ConfirmModal {
 
     fn render(&self, props: &Self::Props, ctx: &RenderContext<Self>) -> UiNode {
         let theme = ctx.theme();
-        let title_color = if props.danger {
-            theme.palette.danger
-        } else {
-            theme.palette.accent
-        };
 
-        Column::new()
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!(" {} ", props.title)).style(
-                    Style::default()
-                        .fg(title_color)
-                        .bg(theme.palette.bg_elevated)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!(" {}", props.body)).style(
-                    Style::default()
-                        .fg(theme.palette.fg_primary)
-                        .bg(theme.palette.bg_elevated),
-                ),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!(" {}", props.subtext))
-                    .style(Style::default().fg(theme.palette.fg_muted)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                Row::new()
-                    .spacing(2)
-                    .child(modal_button(
-                        props.confirm_label,
-                        props.danger,
-                        props.on_confirm.clone(),
-                    ))
-                    .child(modal_button("Cancel", false, props.on_cancel.clone())),
+        Panel::new()
+            .danger()
+            .title_centered(props.title.clone())
+            .padding(Padding::symmetric(1, 2))
+            .child(
+                Column::new()
+                    .child_with(
+                        Constraint::Length(1),
+                        TextNode::new(props.body.clone())
+                            .style(Style::default().fg(theme.palette.fg_primary)),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        TextNode::new(props.subtext.clone())
+                            .style(Style::default().fg(theme.palette.fg_muted)),
+                    )
+                    .child(Spacer::length(1))
+                    .child_with(
+                        Constraint::Length(1),
+                        Row::new()
+                            .flex(Flex::Center)
+                            .spacing(3)
+                            .child(modal_button(
+                                props.confirm_label,
+                                props.danger,
+                                props.on_confirm.clone(),
+                            ))
+                            .child(modal_button("Cancel", false, props.on_cancel.clone())),
+                    ),
             )
             .into_node()
     }
@@ -747,8 +739,8 @@ impl NyshApp {
             .close_on_escape(true)
             .backdrop(true)
             .clear_background(true)
-            .width(Constraint::Length(70))
-            .height(Constraint::Length(6))
+            .width(Constraint::Length(72))
+            .height(Constraint::Length(8))
             .alignment(Alignment::CENTER);
 
         let overlay_id = ctx.overlays().open_modal(config, modal);
@@ -778,38 +770,44 @@ impl NyshApp {
             .close_on_escape(true)
             .backdrop(true)
             .clear_background(true)
-            .width(Constraint::Length(52))
-            .height(Constraint::Length(6))
+            .width(Constraint::Length(56))
+            .height(Constraint::Length(8))
             .alignment(Alignment::CENTER);
 
         let overlay_id = ctx.overlays().open_modal(config, modal);
         self.quit_modal = Some(overlay_id);
     }
 
-    fn render_header(&self, theme: &Theme) -> UiNode {
-        let style = Style::default()
-            .fg(theme.palette.accent)
-            .bg(theme.palette.bg_surface)
-            .add_modifier(Modifier::BOLD);
-        let text = format!(
-            " {} v{} • {} • {} keys • Theme: {} ",
-            self.config.app_name,
-            self.config.version,
-            self.router.current().title(),
-            self.identities.len(),
-            self.theme_mode.label()
-        );
-        TextNode::new(text)
-            .style(style)
-            .constraint(Constraint::Length(1))
+    fn render_detail_row(
+        label: &'static str,
+        value: impl Into<SharedStr>,
+        value_color: nyrui::ratatui::style::Color,
+        theme: &Theme,
+    ) -> UiNode {
+        Row::new()
+            .child_with(
+                Constraint::Length(13),
+                TextNode::new(label).style(Style::default().fg(theme.palette.fg_muted)),
+            )
+            .child_with(
+                Constraint::Min(1),
+                TextNode::new(value.into()).style(Style::default().fg(value_color)),
+            )
             .into_node()
     }
 
     fn render_details_panel(&self, theme: &Theme) -> UiNode {
         let Some(selected) = self.selected_identity() else {
-            return TextNode::new(format!(" No SSH identities in {}", self.config.ssh_config))
-                .style(Style::default().fg(theme.palette.fg_muted))
-                .constraint(Constraint::Length(7))
+            return Panel::new()
+                .title("Details")
+                .padding(Padding::new(1, 1, 0, 1))
+                .constraint(Constraint::Length(8))
+                .child(
+                    TextNode::new(
+                        "Press [n] to generate a new key or [i] to import an existing one.",
+                    )
+                    .style(Style::default().fg(theme.palette.fg_muted)),
+                )
                 .into_node();
         };
 
@@ -819,85 +817,140 @@ impl NyshApp {
             selected.public_key.clone()
         };
 
-        Column::new()
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!(" Details: {} ", selected.alias)).style(
-                    Style::default()
-                        .fg(theme.palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!("   Type:        {}", selected.key_type))
-                    .style(Style::default().fg(theme.palette.fg_primary)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!("   Public key:  {pub_preview}"))
-                    .style(Style::default().fg(theme.palette.info)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!(
-                    "   Host alias:  {} -> {} ({})",
-                    selected.alias, selected.host_name, selected.user
-                ))
-                .style(Style::default().fg(theme.palette.fg_primary)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!("   Fingerprint: {}", selected.fingerprint))
-                    .style(Style::default().fg(theme.palette.fg_muted)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!("   Path:        {}", selected.key_path))
-                    .style(Style::default().fg(theme.palette.info)),
-            )
-            .child_with(
-                Constraint::Length(1),
-                TextNode::new(format!("   Status:      {}", selected.auth_status))
-                    .style(Style::default().fg(theme.palette.success)),
+        let status_color = match &selected.auth_status {
+            AuthStatus::Authenticated(_) => theme.palette.success,
+            AuthStatus::Failed(_) => theme.palette.danger,
+            AuthStatus::NotTested => theme.palette.fg_muted,
+        };
+
+        Panel::new()
+            .title(format!("Details: {}", selected.alias))
+            .padding(Padding::new(0, 1, 0, 1))
+            .constraint(Constraint::Length(8))
+            .child(
+                Column::new()
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Type:",
+                            selected.key_type.to_string(),
+                            theme.palette.fg_primary,
+                            theme,
+                        ),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Public key:",
+                            pub_preview,
+                            theme.palette.info,
+                            theme,
+                        ),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Host alias:",
+                            format!(
+                                "{} -> {} ({})",
+                                selected.alias, selected.host_name, selected.user
+                            ),
+                            theme.palette.fg_primary,
+                            theme,
+                        ),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Fingerprint:",
+                            selected.fingerprint.clone(),
+                            theme.palette.fg_muted,
+                            theme,
+                        ),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Path:",
+                            selected.key_path.clone(),
+                            theme.palette.info,
+                            theme,
+                        ),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        Self::render_detail_row(
+                            "Status:",
+                            selected.auth_status.to_string(),
+                            status_color,
+                            theme,
+                        ),
+                    ),
             )
             .into_node()
     }
 
     fn render_identities_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
-        let rows: Rc<[SshIdentity]> = self.identities.clone().into();
-        let on_select = ctx.callback(NyshMsg::SelectRow);
-        let on_activate = ctx.callback(|_| NyshMsg::TestSelected);
+        let count_text = format!("{:>12}", format!("{} keys", self.identities.len()));
+        let section_header = Row::new()
+            .child_with(
+                Constraint::Min(1),
+                TextNode::new("SSH Identities").style(
+                    Style::default()
+                        .fg(theme.palette.fg_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            )
+            .child_with(
+                Constraint::Length(12),
+                TextNode::new(count_text).style(Style::default().fg(theme.palette.fg_muted)),
+            );
 
-        let table = DataTable::new(rows)
-            .column(
-                TableColumn::new("alias", "ALIAS", Constraint::Length(20))
-                    .accessor(|item: &SshIdentity| SharedStr::from(item.alias.clone()))
-                    .sort_by_key(|item: &SshIdentity| item.alias.clone()),
-            )
-            .column(
-                TableColumn::new("host", "HOSTNAME", Constraint::Length(16))
-                    .accessor(|item: &SshIdentity| SharedStr::from(item.host_name.clone()))
-                    .sort_by_key(|item: &SshIdentity| item.host_name.clone()),
-            )
-            .column(
-                TableColumn::new("type", "TYPE", Constraint::Length(10))
-                    .accessor(|item: &SshIdentity| SharedStr::from(item.key_type.to_string())),
-            )
-            .column(
-                TableColumn::new("status", "STATUS", Constraint::Min(18))
-                    .accessor(|item: &SshIdentity| SharedStr::from(item.auth_status.to_string())),
-            )
-            .selected(self.selected_index)
-            .wrap_around(true)
-            .on_select(on_select)
-            .on_activate(on_activate)
-            .key("ssh-identities-table")
-            .constraint(Constraint::Min(5));
+        let list_section: UiNode = if self.identities.is_empty() {
+            TextNode::new(format!("No SSH identities in {}", self.config.ssh_config))
+                .style(Style::default().fg(theme.palette.fg_muted))
+                .constraint(Constraint::Min(3))
+                .into_node()
+        } else {
+            let rows: Rc<[SshIdentity]> = self.identities.clone().into();
+            let on_select = ctx.callback(NyshMsg::SelectRow);
+            let on_activate = ctx.callback(|_| NyshMsg::TestSelected);
+
+            DataTable::new(rows)
+                .column(
+                    TableColumn::new("alias", "ALIAS", Constraint::Length(22))
+                        .accessor(|item: &SshIdentity| SharedStr::from(item.alias.clone()))
+                        .sort_by_key(|item: &SshIdentity| item.alias.clone()),
+                )
+                .column(
+                    TableColumn::new("host", "HOSTNAME", Constraint::Length(18))
+                        .accessor(|item: &SshIdentity| SharedStr::from(item.host_name.clone()))
+                        .sort_by_key(|item: &SshIdentity| item.host_name.clone()),
+                )
+                .column(
+                    TableColumn::new("type", "TYPE", Constraint::Length(10))
+                        .accessor(|item: &SshIdentity| SharedStr::from(item.key_type.to_string())),
+                )
+                .column(
+                    TableColumn::new("status", "STATUS", Constraint::Min(18)).accessor(
+                        |item: &SshIdentity| SharedStr::from(item.auth_status.to_string()),
+                    ),
+                )
+                .selected(self.selected_index)
+                .wrap_around(true)
+                .on_select(on_select)
+                .on_activate(on_activate)
+                .key("ssh-identities-table")
+                .constraint(Constraint::Min(3))
+                .into_node()
+        };
 
         Column::new()
-            .child_with(Constraint::Min(5), table)
-            .child_with(Constraint::Length(7), self.render_details_panel(theme))
+            .child_with(Constraint::Length(1), section_header)
+            .child(Divider::new())
+            .child_with(Constraint::Min(3), list_section)
+            .child(Divider::new())
+            .child_with(Constraint::Length(8), self.render_details_panel(theme))
             .into_node()
     }
 
@@ -998,16 +1051,25 @@ impl NyshApp {
             theme,
         );
 
+        let field_height = |field: &str| {
+            if self.form.first_field_error(field).is_some() {
+                Constraint::Length(3)
+            } else {
+                Constraint::Length(2)
+            }
+        };
+
         let mut col = Column::new()
             .child_with(
                 Constraint::Length(1),
-                TextNode::new(" Generate SSH Key & Config Alias (Ctrl+S to create, Esc to cancel)")
+                TextNode::new("Generate SSH Key & Config Alias (Ctrl+S to create, Esc to cancel)")
                     .style(Style::default().fg(theme.palette.info)),
             )
-            .child_with(Constraint::Length(3), alias_field)
-            .child_with(Constraint::Length(3), host_field)
-            .child_with(Constraint::Length(3), email_field)
-            .child_with(Constraint::Length(3), algo_field)
+            .child(Divider::new())
+            .child_with(field_height("alias"), alias_field)
+            .child_with(field_height("host_name"), host_field)
+            .child_with(field_height("email"), email_field)
+            .child_with(field_height("algorithm"), algo_field)
             .child_with(Constraint::Length(2), pass_field);
 
         if let Some(form_err) = self.form.form_error() {
@@ -1078,15 +1140,24 @@ impl NyshApp {
             theme,
         );
 
+        let field_height = |field: &str| {
+            if self.import_form.first_field_error(field).is_some() {
+                Constraint::Length(3)
+            } else {
+                Constraint::Length(2)
+            }
+        };
+
         let mut col = Column::new()
             .child_with(
                 Constraint::Length(1),
-                TextNode::new(" Import Existing SSH Private Key (Ctrl+S to import, Esc to cancel)")
+                TextNode::new("Import Existing SSH Private Key (Ctrl+S to import, Esc to cancel)")
                     .style(Style::default().fg(theme.palette.info)),
             )
-            .child_with(Constraint::Length(3), alias_field)
-            .child_with(Constraint::Length(3), key_path_field)
-            .child_with(Constraint::Length(3), host_field)
+            .child(Divider::new())
+            .child_with(field_height("alias"), alias_field)
+            .child_with(field_height("key_path"), key_path_field)
+            .child_with(field_height("host_name"), host_field)
             .child_with(Constraint::Length(2), user_field);
 
         if let Some(form_err) = self.import_form.form_error() {
@@ -1158,7 +1229,7 @@ impl NyshApp {
             }
         }
 
-        col = col.child_with(
+        col = col.child(Divider::new()).child_with(
             Constraint::Length(1),
             TextNode::new(format!(
                 " Untracked SSH Keys in Directory ({}):",
@@ -1573,36 +1644,72 @@ impl Component for NyshApp {
             NyshRoute::Inspect => self.render_inspect_view(&theme),
         };
 
-        let resolve_ctx = KeyResolveContext {
-            active_view: Some(active_route.view_scope()),
-            has_overlay: false,
-            has_component: false,
-            is_editing_text: matches!(active_route, NyshRoute::Create | NyshRoute::Import),
+        let frame_title: SharedStr = match active_route {
+            NyshRoute::Identities => SharedStr::from(self.config.app_name.clone()),
+            other => SharedStr::Static(other.title()),
         };
 
-        let status = StatusBar::new()
-            .left(self.status_message.clone())
-            .right(format!("Theme: {}", self.theme_mode.label()))
-            .from_keymap(&self.keymap, resolve_ctx, |shortcut| {
-                SharedStr::Static(shortcut.hint_label())
-            })
+        let hints: Vec<KeyHint> = match active_route {
+            NyshRoute::Identities => vec![
+                KeyHint::new("[n]", "New"),
+                KeyHint::new("[i]", "Import"),
+                KeyHint::new("[c]", "Copy"),
+                KeyHint::new("[t]", "Test"),
+                KeyHint::new("[d]", "Remove"),
+                KeyHint::new("[v]", "Inspect"),
+                KeyHint::new("[↑/↓]", "Nav"),
+                KeyHint::new("[q]", "Quit"),
+            ],
+            NyshRoute::Create | NyshRoute::Import => vec![
+                KeyHint::new("[Tab/↑↓]", "Field"),
+                KeyHint::new("[Ctrl+S]", "Submit"),
+                KeyHint::new("[Esc]", "Cancel"),
+                KeyHint::new("[Ctrl+T]", "Theme"),
+            ],
+            NyshRoute::Inspect => vec![
+                KeyHint::new("[Esc/q]", "Back"),
+                KeyHint::new("[Ctrl+P]", "Palette"),
+                KeyHint::new("[Ctrl+T]", "Theme"),
+            ],
+        };
+
+        let status_bar = StatusBar::new()
+            .centered(true)
+            .transparent(true)
+            .hints(hints)
             .key("nysh-status-bar")
             .constraint(Constraint::Length(1));
 
-        let divider_title = format!(" {} ", self.config.ssh_config);
-        let divider = CanvasDraw::new(move |frame: &mut Frame<'_>, area: Rect| {
-            let block = Block::default()
-                .borders(Borders::TOP)
-                .title(divider_title.as_str());
-            frame.render_widget(Paragraph::new("").block(block), area);
-        })
-        .constraint(Constraint::Length(1));
+        let status_title_style = if self.status_message.as_str() == "Ready" {
+            Style::default().fg(theme.palette.fg_muted)
+        } else {
+            Style::default()
+                .fg(theme.palette.accent)
+                .add_modifier(Modifier::BOLD)
+        };
 
-        Column::new()
-            .child_with(Constraint::Length(1), self.render_header(&theme))
-            .child_with(Constraint::Length(1), divider)
-            .child_with(Constraint::Min(8), body)
-            .child_with(Constraint::Length(1), status)
+        Panel::new()
+            .bordered(false)
+            .padding(Padding::symmetric(1, 2))
+            .child(
+                Column::new()
+                    .child(
+                        Panel::new()
+                            .title(frame_title)
+                            .title_right(format!("v{}", self.config.version))
+                            .padding(Padding::new(1, 2, 0, 2))
+                            .constraint(Constraint::Min(10))
+                            .child(body),
+                    )
+                    .child(
+                        Panel::new()
+                            .title(self.status_message.clone())
+                            .title_style(status_title_style)
+                            .title_right(format!("Theme: {}", self.theme_mode.label()))
+                            .constraint(Constraint::Length(3))
+                            .child(status_bar),
+                    ),
+            )
             .into_node()
     }
 }
