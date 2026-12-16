@@ -1,10 +1,14 @@
 # Nysh
 
-**SSH identity manager for GitHub, built for the terminal.**
+**SSH identity manager for GitHub, built for the terminal with [Nyrui](https://github.com/nyverune/nyrui).**
 
-Nysh is a terminal application for managing multiple SSH identities used with GitHub. It helps developers create or import SSH keys, configure SSH host aliases, test authentication, and use the correct identity for each Git repository.
+<p align="left">
+  <a href="https://github.com/nyverune/nysh/actions/workflows/ci.yml"><img src="https://github.com/nyverune/nysh/actions/workflows/ci.yml/badge.svg" alt="CI Status" height="28" /></a>
+  <a href="https://github.com/nyverune/nyrui"><img src="https://raw.githubusercontent.com/nyverune/nyrui/main/assets/badges/built-with-nyrui.svg" alt="Built with Nyrui" /></a>
+  <a href="https://github.com/nyverune/brand"><img src="https://raw.githubusercontent.com/nyverune/brand/main/assets/badges/ecosystem-nyverune.svg" alt="Ecosystem: Nyverune" /></a>
+</p>
 
-Nysh provides both a **CLI and an interactive TUI**, sharing the same core functionality.
+Nysh is a dual-interface (**CLI + interactive TUI**) terminal application for managing multiple SSH identities used with GitHub and Git hosts. Built as the flagship reference application for **[`nyrui`](https://crates.io/crates/nyrui)**, it shares a single typed `#[action]` layer across both interfaces.
 
 ## Problem
 
@@ -71,25 +75,25 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 
 ## CLI & TUI
 
-Nysh is designed around a shared application core with two interfaces.
+Nysh is built on **[`nyrui`](https://github.com/nyverune/nyrui)** around a shared `#[action]` core powering two interfaces:
 
-The **CLI** is intended for direct operations, scripting, and automation:
+The **headless CLI** (never enters raw terminal mode or allocates the TUI arena) is designed for scripting and automation:
 
 ```bash
-nysh list
-nysh test github-personal
-nysh generate github-work
+nysh list --format table
+nysh list --host github --format json
+nysh create --alias github-work --host-name github.com --email dev@company.com
+nysh test github-work
+nysh delete github-work        # removes only ~/.ssh/config alias; preserves private keys
 ```
 
-The **TUI** is intended for interactive identity management:
+The **interactive TUI** launches when invoked with no subcommand:
 
 ```bash
 nysh
 ```
 
-The exact commands and interface will evolve during development.
-
-Both interfaces should use the same underlying logic rather than implementing separate versions of the application's behavior.
+Interactive shortcuts include `n` (new identity form with `FormState` validation), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
 
 ## Example: Multiple GitHub Accounts
 
@@ -137,18 +141,15 @@ The interface should remain useful without relying entirely on color.
 
 ## Technology
 
-The initial implementation is planned in Rust.
+Nysh is built in Rust (Edition 2024) on top of [`nyrui`](https://crates.io/crates/nyrui):
 
 | Dependency | Purpose |
 | --- | --- |
-| `ratatui` | Terminal user interface |
-| `crossterm` | Terminal input and control |
-| `clap` | CLI arguments and subcommands |
-| `serde` + `toml` | Configuration serialization |
-| `anyhow` / `thiserror` | Error handling |
-| `directories` | User configuration paths |
-
-Tokio or other asynchronous infrastructure should only be introduced if a concrete use case requires it.
+| `nyrui` | Declarative TUI runtime, widgets (`DataTable`, `CommandPalette`, `StatusBar`), `Router`, `FormState`, `OverlayManager`, `Theme`, and headless `clap` CLI adapter |
+| `tokio` | Async action dispatch runtime |
+| `arboard` | Cross-platform public key clipboard copy |
+| `serde` + `toml` | Configuration & structured JSON output serialization |
+| `directories` + `home` | Cross-platform `~/.config/nysh` and `~/.ssh` path resolution |
 
 ## Configuration
 
@@ -189,27 +190,23 @@ Nysh does not require the GitHub API for its core SSH workflows. SSH and local G
 
 ## Architecture
 
-Nysh should remain independent from any Nyverune-specific shared framework during its initial development.
-
-The application will be structured around a shared core that can be consumed by both the CLI and TUI:
+Nysh uses [`nyrui`](https://github.com/nyverune/nyrui)'s dual-interface architecture (**RFC-0002**) so both CLI subcommands and interactive TUI views dispatch the exact same validated `#[action]` definitions against `SshService`:
 
 ```text
 ┌─────────────┐     ┌─────────────┐
-│     CLI     │     │     TUI     │
+│  Nyrui CLI  │     │  Nyrui TUI  │
 └──────┬──────┘     └──────┬──────┘
        │                   │
        └─────────┬─────────┘
-                 │
+                 │  #[action] + Validate
           ┌──────▼──────┐
-          │    Core     │
+          │ SshService  │
           └──────┬──────┘
                  │
        ┌─────────┼─────────┐
        │         │         │
-     SSH       Git      Config
+  ~/.ssh/config ssh-keygen Config
 ```
-
-Once multiple Nyverune applications reveal genuinely shared patterns, reusable components can be extracted into a separate crate such as `nyverune-tui`.
 
 ## Development Approach
 
