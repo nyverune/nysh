@@ -5,17 +5,14 @@
 //! `ComponentContext::dispatch` from the TUI.
 
 use crate::domain::{
-    Algorithm, AuthCheckResult, CreateIdentityRequest, IdentityList, RemovedIdentity, SshIdentity,
-    SshService,
+    Algorithm, AuthCheckResult, CreateIdentityRequest, IdentityList, ImportIdentityRequest,
+    RemovedIdentity, SshIdentity, SshInspection, SshService,
 };
 use nyrui::prelude::*;
 
-/// Shared semantic domain validator for [`CreateIdentityInput`], enforced identically
-/// by the CLI parser and the TUI [`FormState<CreateIdentityInput>`].
-pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), ValidationErrors> {
-    let mut errors = ValidationErrors::new();
-
-    let alias = input.alias.trim();
+/// Validates `alias` syntax shared by `create_identity` and `import_identity`.
+fn validate_alias_field(alias: &str, errors: &mut ValidationErrors) {
+    let alias = alias.trim();
     if alias.is_empty() {
         errors.add("alias", "Alias is required (e.g. github-work)");
     } else if alias.chars().any(char::is_whitespace) {
@@ -31,13 +28,24 @@ pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), Valid
             "Alias may only contain ASCII letters, digits, '-', '_', or '.'",
         );
     }
+}
 
-    let host_name = input.host_name.trim();
+/// Validates `host_name` syntax shared by `create_identity` and `import_identity`.
+fn validate_host_name_field(host_name: &str, errors: &mut ValidationErrors) {
+    let host_name = host_name.trim();
     if host_name.is_empty() {
         errors.add("host_name", "HostName is required (e.g. github.com)");
     } else if host_name.chars().any(char::is_whitespace) {
         errors.add("host_name", "HostName cannot contain whitespace");
     }
+}
+
+/// Shared semantic domain validator for [`CreateIdentityInput`], enforced identically
+/// by the CLI parser and the TUI [`FormState<CreateIdentityInput>`].
+pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    validate_alias_field(&input.alias, &mut errors);
+    validate_host_name_field(&input.host_name, &mut errors);
 
     let email = input.email.trim();
     if email.is_empty() {
@@ -50,6 +58,29 @@ pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), Valid
         errors.add(
             "algorithm",
             "Algorithm must be ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, or mldsa44-ed25519",
+        );
+    }
+
+    errors.into_result()
+}
+
+/// Shared semantic domain validator for [`ImportIdentityInput`], enforced identically
+/// by the CLI parser and the TUI [`FormState<ImportIdentityInput>`].
+pub fn validate_import_identity(input: &ImportIdentityInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    validate_alias_field(&input.alias, &mut errors);
+    validate_host_name_field(&input.host_name, &mut errors);
+
+    let key_path = input.key_path.trim();
+    if key_path.is_empty() {
+        errors.add(
+            "key_path",
+            "Private key path is required (e.g. ~/.ssh/id_ed25519)",
+        );
+    } else if key_path.ends_with(".pub") {
+        errors.add(
+            "key_path",
+            "Provide the private key path without the `.pub` suffix",
         );
     }
 
@@ -158,6 +189,47 @@ pub async fn test_identity(
     service.test_auth(alias.trim())
 }
 
+/// Import an existing SSH private key file into `~/.ssh/config` under a new Host alias.
+#[action(
+    id = "identity.import",
+    cli = "import",
+    validate = validate_import_identity
+)]
+pub async fn import_identity(
+    ctx: &AppContext,
+    /// SSH config Host alias (e.g. github-personal)
+    #[arg(long)]
+    alias: String,
+    /// Path to existing SSH private key file (e.g. ~/.ssh/id_ed25519)
+    #[arg(long, short = 'k')]
+    key_path: String,
+    /// Target SSH HostName (e.g. github.com, gitlab.com)
+    #[arg(long, default_value = "github.com")]
+    host_name: String,
+    /// SSH User directive
+    #[arg(long, short, default_value = "git")]
+    user: String,
+) -> Result<SshIdentity, AppError> {
+    let service = ctx.require_service::<SshService>()?;
+    service.import_key(ImportIdentityRequest {
+        alias: alias.trim().to_string(),
+        key_path: key_path.trim().to_string(),
+        host_name: host_name.trim().to_string(),
+        user: user.trim().to_string(),
+    })
+}
+
+/// Inspect existing `~/.ssh/config`, key permissions, and untracked keys in `~/.ssh`.
+#[action(
+    id = "ssh.inspect",
+    cli = "inspect",
+    aliases = ["config", "doctor"]
+)]
+pub async fn inspect_ssh_config(ctx: &AppContext) -> Result<SshInspection, AppError> {
+    let service = ctx.require_service::<SshService>()?;
+    service.inspect()
+}
+
 impl Default for CreateIdentityInput {
     fn default() -> Self {
         Self {
@@ -167,6 +239,17 @@ impl Default for CreateIdentityInput {
             email: String::new(),
             algorithm: String::from("ed25519"),
             passphrase: String::new(),
+        }
+    }
+}
+
+impl Default for ImportIdentityInput {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            key_path: String::new(),
+            host_name: String::from("github.com"),
+            user: String::from("git"),
         }
     }
 }
