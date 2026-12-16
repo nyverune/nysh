@@ -1,14 +1,22 @@
 //! Shared dual-interface `#[action]` definitions for **Nysh** (**RFC-0002**).
 //!
 //! Each action executes identically whether invoked headlessly via CLI subcommands
-//! (`nysh list`, `nysh create`, `nysh delete`, `nysh test`) or interactively via
-//! `ComponentContext::dispatch` from the TUI.
+//! (`nysh list`, `nysh create`, `nysh import`, `nysh delete`, `nysh test`, `nysh inspect`,
+//! `nysh default`, `nysh profile`, `nysh repo`, `nysh assign`, `nysh clone`, `nysh diagnose`)
+//! or interactively via `ComponentContext::dispatch` from the TUI.
 
+use crate::config::{AppConfig, ConfigStore};
 use crate::domain::{
-    Algorithm, AuthCheckResult, CreateIdentityRequest, IdentityList, ImportIdentityRequest,
-    RemovedIdentity, SshIdentity, SshInspection, SshService,
+    Algorithm, AuthCheckResult, CreateIdentityRequest, DefaultIdentityInfo, IdentityList,
+    IdentityProfileInfo, ImportIdentityRequest, RemovedIdentity, SshIdentity, SshInspection,
+    SshService,
+};
+use crate::git::{
+    CloneRepoResult, GitRepoInspection, GitService, RemoteProtocol, RepoAssignmentPlan,
+    parse_remote_url,
 };
 use nyrui::prelude::*;
+use std::path::Path;
 
 /// Validates `alias` syntax shared by `create_identity` and `import_identity`.
 fn validate_alias_field(alias: &str, errors: &mut ValidationErrors) {
@@ -40,6 +48,20 @@ fn validate_host_name_field(host_name: &str, errors: &mut ValidationErrors) {
     }
 }
 
+/// Validates an optional Git email field when non-empty.
+fn validate_optional_email_field(
+    field_name: &'static str,
+    email: Option<&str>,
+    errors: &mut ValidationErrors,
+) {
+    if let Some(raw) = email {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && (!trimmed.contains('@') || !trimmed.contains('.')) {
+            errors.add(field_name, "Email must look like user@domain");
+        }
+    }
+}
+
 /// Shared semantic domain validator for [`CreateIdentityInput`], enforced identically
 /// by the CLI parser and the TUI [`FormState<CreateIdentityInput>`].
 pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), ValidationErrors> {
@@ -60,6 +82,8 @@ pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), Valid
             "Algorithm must be ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, or mldsa44-ed25519",
         );
     }
+
+    validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
 
     errors.into_result()
 }
@@ -84,6 +108,8 @@ pub fn validate_import_identity(input: &ImportIdentityInput) -> Result<(), Valid
         );
     }
 
+    validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
+
     errors.into_result()
 }
 
@@ -103,6 +129,91 @@ pub fn validate_test_identity(input: &TestIdentityInput) -> Result<(), Validatio
         errors.add("alias", "SSH host alias is required");
     }
     errors.into_result()
+}
+
+/// Validates [`ConfigureIdentityProfileInput`].
+pub fn validate_configure_profile(
+    input: &ConfigureIdentityProfileInput,
+) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    if input.alias.trim().is_empty() {
+        errors.add("alias", "SSH host alias is required");
+    }
+    validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
+    errors.into_result()
+}
+
+/// Validates [`AssignRepoIdentityInput`].
+pub fn validate_assign_repo(input: &AssignRepoIdentityInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    if input.alias.trim().is_empty() {
+        errors.add("alias", "SSH host alias is required");
+    }
+    if input.remote.trim().is_empty() {
+        errors.add("remote", "Git remote name is required (e.g. origin)");
+    }
+    errors.into_result()
+}
+
+/// Validates [`CloneRepoInput`].
+pub fn validate_clone_repo(input: &CloneRepoInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    let url = input.url.trim();
+    if url.is_empty() {
+        errors.add(
+            "url",
+            "Repository URL is required (e.g. git@github.com:owner/repo.git)",
+        );
+    } else {
+        let parsed = parse_remote_url(url);
+        if parsed.protocol == RemoteProtocol::LocalOrOther || parsed.repo_path.trim().is_empty() {
+            errors.add(
+                "url",
+                "Provide a valid Git SSH or HTTPS repository URL (e.g. git@github.com:owner/repo.git)",
+            );
+        }
+    }
+    if let Some(id) = &input.identity {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_whitespace) {
+            errors.add("identity", "Identity alias cannot contain whitespace");
+        }
+    }
+    errors.into_result()
+}
+
+fn load_config_snapshot(ctx: &AppContext) -> Result<AppConfig, AppError> {
+    match ctx.service::<ConfigStore>() {
+        Some(store) => store.snapshot(),
+        None => Ok(AppConfig::default()),
+    }
+}
+
+fn persist_identity_metadata(
+    ctx: &AppContext,
+    alias: &str,
+    git_name: Option<String>,
+    git_email: Option<String>,
+    set_default: bool,
+) -> Result<(), AppError> {
+    let has_profile_updates = git_name.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || git_email.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    if !has_profile_updates && !set_default {
+        return Ok(());
+    }
+
+    if let Some(store) = ctx.service::<ConfigStore>() {
+        store.update_and_save(|cfg| {
+            if has_profile_updates {
+                cfg.upsert_identity_profile(alias, git_name, git_email);
+            }
+            if set_default {
+                cfg.set_default_identity(Some(alias.to_string()));
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// List SSH identities configured in `~/.ssh/config`.
@@ -125,6 +236,7 @@ pub async fn list_identities(
     aliases = ["new", "generate"],
     validate = validate_create_identity
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_identity(
     ctx: &AppContext,
     /// SSH config Host alias (e.g. github-work)
@@ -145,17 +257,29 @@ pub async fn create_identity(
     /// Optional key passphrase (empty for none)
     #[arg(long, default_value = "")]
     passphrase: String,
+    /// Optional local Git `user.name` stored in `config.toml` for this identity
+    #[arg(long)]
+    git_name: Option<String>,
+    /// Optional local Git `user.email` stored in `config.toml` for this identity
+    #[arg(long)]
+    git_email: Option<String>,
+    /// Mark this identity as `ssh.default_identity` in `config.toml`
+    #[arg(long)]
+    default: bool,
 ) -> Result<SshIdentity, AppError> {
     let service = ctx.require_service::<SshService>()?;
     let parsed_algo = Algorithm::parse_user_name(&algorithm)?;
-    service.create(CreateIdentityRequest {
-        alias: alias.trim().to_string(),
+    let trimmed_alias = alias.trim().to_string();
+    let created = service.create(CreateIdentityRequest {
+        alias: trimmed_alias.clone(),
         host_name: host_name.trim().to_string(),
         user: user.trim().to_string(),
         email: email.trim().to_string(),
         algorithm: parsed_algo,
         passphrase,
-    })
+    })?;
+    persist_identity_metadata(ctx, &trimmed_alias, git_name, git_email, default)?;
+    Ok(created)
 }
 
 /// Remove a Host alias from `~/.ssh/config` without deleting private keys on disk.
@@ -171,7 +295,17 @@ pub async fn delete_identity(
     alias: String,
 ) -> Result<RemovedIdentity, AppError> {
     let service = ctx.require_service::<SshService>()?;
-    service.remove_alias(alias.trim())
+    let trimmed = alias.trim();
+    let removed = service.remove_alias(trimmed)?;
+    if let Some(store) = ctx.service::<ConfigStore>() {
+        let snapshot = store.snapshot()?;
+        if snapshot.default_identity() == Some(trimmed) {
+            store.update_and_save(|cfg| {
+                cfg.clear_default_if_matches(trimmed);
+            })?;
+        }
+    }
+    Ok(removed)
 }
 
 /// Test SSH authentication for a configured Host alias.
@@ -195,6 +329,7 @@ pub async fn test_identity(
     cli = "import",
     validate = validate_import_identity
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn import_identity(
     ctx: &AppContext,
     /// SSH config Host alias (e.g. github-personal)
@@ -209,25 +344,284 @@ pub async fn import_identity(
     /// SSH User directive
     #[arg(long, short, default_value = "git")]
     user: String,
+    /// Optional local Git `user.name` stored in `config.toml` for this identity
+    #[arg(long)]
+    git_name: Option<String>,
+    /// Optional local Git `user.email` stored in `config.toml` for this identity
+    #[arg(long)]
+    git_email: Option<String>,
+    /// Mark this identity as `ssh.default_identity` in `config.toml`
+    #[arg(long)]
+    default: bool,
 ) -> Result<SshIdentity, AppError> {
     let service = ctx.require_service::<SshService>()?;
-    service.import_key(ImportIdentityRequest {
-        alias: alias.trim().to_string(),
+    let trimmed_alias = alias.trim().to_string();
+    let imported = service.import_key(ImportIdentityRequest {
+        alias: trimmed_alias.clone(),
         key_path: key_path.trim().to_string(),
         host_name: host_name.trim().to_string(),
         user: user.trim().to_string(),
-    })
+    })?;
+    persist_identity_metadata(ctx, &trimmed_alias, git_name, git_email, default)?;
+    Ok(imported)
 }
 
 /// Inspect existing `~/.ssh/config`, key permissions, and untracked keys in `~/.ssh`.
 #[action(
     id = "ssh.inspect",
     cli = "inspect",
-    aliases = ["config", "doctor"]
+    aliases = ["config"]
 )]
 pub async fn inspect_ssh_config(ctx: &AppContext) -> Result<SshInspection, AppError> {
     let service = ctx.require_service::<SshService>()?;
     service.inspect()
+}
+
+/// View, set, or clear the default SSH identity stored in `config.toml`.
+#[action(
+    id = "identity.default",
+    cli = "default",
+    aliases = ["set-default"]
+)]
+pub async fn set_default_identity(
+    ctx: &AppContext,
+    /// SSH host alias to set as default (omit to view current default)
+    alias: Option<String>,
+    /// Clear the configured default SSH identity
+    #[arg(long)]
+    clear: bool,
+) -> Result<DefaultIdentityInfo, AppError> {
+    let store = ctx.require_service::<ConfigStore>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+
+    if clear {
+        let updated = store.update_and_save(|cfg| cfg.set_default_identity(None))?;
+        return Ok(DefaultIdentityInfo {
+            default_identity: updated.default_identity().map(ToOwned::to_owned),
+            config_path: updated.config_path.display().to_string(),
+        });
+    }
+
+    if let Some(target) = alias.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let identities = ssh.list(None)?;
+        if !identities.iter().any(|id| id.alias == target) {
+            return Err(AppError::not_found(format!(
+                "SSH host alias `{target}` not found in {}",
+                ssh.config_path().display()
+            )));
+        }
+        let updated =
+            store.update_and_save(|cfg| cfg.set_default_identity(Some(target.to_string())))?;
+        return Ok(DefaultIdentityInfo {
+            default_identity: updated.default_identity().map(ToOwned::to_owned),
+            config_path: updated.config_path.display().to_string(),
+        });
+    }
+
+    let snapshot = store.snapshot()?;
+    Ok(DefaultIdentityInfo {
+        default_identity: snapshot.default_identity().map(ToOwned::to_owned),
+        config_path: snapshot.config_path.display().to_string(),
+    })
+}
+
+/// View or configure per-identity Git authorship (`git_name`, `git_email`) in `config.toml`.
+#[action(
+    id = "identity.profile",
+    cli = "profile",
+    validate = validate_configure_profile
+)]
+pub async fn configure_identity_profile(
+    ctx: &AppContext,
+    /// SSH host alias whose Git authorship profile to view or update
+    alias: String,
+    /// Local Git `user.name` for this identity
+    #[arg(long)]
+    git_name: Option<String>,
+    /// Local Git `user.email` for this identity
+    #[arg(long)]
+    git_email: Option<String>,
+    /// Clear stored Git authorship profile for this identity
+    #[arg(long)]
+    clear: bool,
+) -> Result<IdentityProfileInfo, AppError> {
+    let store = ctx.require_service::<ConfigStore>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let target = alias.trim();
+
+    let identities = ssh.list(None)?;
+    if !identities.iter().any(|id| id.alias == target) {
+        return Err(AppError::not_found(format!(
+            "SSH host alias `{target}` not found in {}",
+            ssh.config_path().display()
+        )));
+    }
+
+    let snapshot = if clear {
+        store.update_and_save(|cfg| {
+            cfg.replace_identity_profile(target, None, None);
+        })?
+    } else if git_name.is_some() || git_email.is_some() {
+        store.update_and_save(|cfg| {
+            let existing = cfg.identity_profile(target).cloned().unwrap_or_default();
+            let next_name = match git_name {
+                Some(raw) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                None => existing.git_name,
+            };
+            let next_email = match git_email {
+                Some(raw) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                None => existing.git_email,
+            };
+            cfg.replace_identity_profile(target, next_name, next_email);
+        })?
+    } else {
+        store.snapshot()?
+    };
+
+    let profile = snapshot.identity_profile(target);
+    Ok(IdentityProfileInfo {
+        alias: target.to_string(),
+        git_name: profile.and_then(|p| p.git_name.clone()),
+        git_email: profile.and_then(|p| p.git_email.clone()),
+        is_default: snapshot.default_identity() == Some(target),
+    })
+}
+
+/// Detect the current Git repository, display remotes/SSH alias, local authorship, and diagnostics.
+#[action(
+    id = "git.repo",
+    cli = "repo",
+    aliases = ["status"]
+)]
+pub async fn inspect_git_repo(
+    ctx: &AppContext,
+    /// Optional repository directory path (defaults to current working directory)
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+    /// Also run a live `ssh -T` authentication check for the matched identity
+    #[arg(long)]
+    test_auth: bool,
+) -> Result<GitRepoInspection, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let config = load_config_snapshot(ctx)?;
+    let path_ref = path.as_deref().map(Path::new);
+    git.inspect_repo(path_ref, ssh, &config, test_auth)
+}
+
+/// Associate a Git repository remote with a selected SSH identity (preview by default; `--yes` applies).
+#[action(
+    id = "git.assign",
+    cli = "assign",
+    aliases = ["use"],
+    validate = validate_assign_repo
+)]
+pub async fn assign_repo_identity(
+    ctx: &AppContext,
+    /// SSH host alias to associate with the repository
+    alias: String,
+    /// Git remote name to update
+    #[arg(long, short = 'r', default_value = "origin")]
+    remote: String,
+    /// Optional repository directory path (defaults to current working directory)
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+    /// Do not update local `git config user.name` / `user.email` from the identity profile
+    #[arg(long)]
+    no_authorship: bool,
+    /// Confirm and apply the proposed remote URL and Git authorship changes
+    #[arg(long, short = 'y')]
+    yes: bool,
+) -> Result<RepoAssignmentPlan, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let config = load_config_snapshot(ctx)?;
+    let path_ref = path.as_deref().map(Path::new);
+    let apply_authorship = !no_authorship;
+
+    if yes {
+        git.apply_assign(
+            path_ref,
+            remote.trim(),
+            alias.trim(),
+            apply_authorship,
+            ssh,
+            &config,
+        )
+    } else {
+        git.plan_assign(
+            path_ref,
+            remote.trim(),
+            alias.trim(),
+            apply_authorship,
+            ssh,
+            &config,
+        )
+    }
+}
+
+/// Clone a Git repository using a selected SSH identity (or `default_identity`) and configure local authorship.
+#[action(
+    id = "git.clone",
+    cli = "clone",
+    validate = validate_clone_repo
+)]
+pub async fn clone_repo(
+    ctx: &AppContext,
+    /// Git repository URL (SSH or HTTPS)
+    url: String,
+    /// SSH host alias to use (falls back to `ssh.default_identity` in `config.toml`)
+    #[arg(long, short = 'i')]
+    identity: Option<String>,
+    /// Optional target directory path
+    #[arg(long, short = 'd')]
+    destination: Option<String>,
+) -> Result<CloneRepoResult, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let config = load_config_snapshot(ctx)?;
+    let dest_ref = destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    git.clone_repo(url.trim(), identity.as_deref(), dest_ref, ssh, &config)
+}
+
+/// Diagnose common Git remote, authorship, and SSH authentication issues in the current repository.
+#[action(
+    id = "git.diagnose",
+    cli = "diagnose",
+    aliases = ["doctor"]
+)]
+pub async fn diagnose_repo(
+    ctx: &AppContext,
+    /// Optional repository directory path (defaults to current working directory)
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+    /// Also run a live `ssh -T` authentication test for the matched identity
+    #[arg(long)]
+    test_auth: bool,
+) -> Result<GitRepoInspection, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let config = load_config_snapshot(ctx)?;
+    let path_ref = path.as_deref().map(Path::new);
+    git.inspect_repo(path_ref, ssh, &config, test_auth)
 }
 
 impl Default for CreateIdentityInput {
@@ -239,6 +633,9 @@ impl Default for CreateIdentityInput {
             email: String::new(),
             algorithm: String::from("ed25519"),
             passphrase: String::new(),
+            git_name: None,
+            git_email: None,
+            default: false,
         }
     }
 }
@@ -250,6 +647,32 @@ impl Default for ImportIdentityInput {
             key_path: String::new(),
             host_name: String::from("github.com"),
             user: String::from("git"),
+            git_name: None,
+            git_email: None,
+            default: false,
+        }
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for CloneRepoInput {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            identity: None,
+            destination: None,
+        }
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for ConfigureIdentityProfileInput {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            git_name: None,
+            git_email: None,
+            clear: false,
         }
     }
 }
