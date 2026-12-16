@@ -25,8 +25,10 @@ use crate::domain::{
     RemovedIdentity, SshIdentity, SshInspection, SshService,
 };
 use crate::git::{
-    CloneRepoResult, DiagnosticSeverity, GitRepoInspection, RepoAssignmentPlan, rewrite_remote_url,
+    CloneRepoResult, DiagnosticSeverity, GitRepoInspection, RepoAssignmentPlan,
+    resolve_identity_authorship, rewrite_remote_url,
 };
+use crate::prompt::CliPromptPolicy;
 use nyrui::crossterm::event;
 use nyrui::prelude::*;
 use nyrui::ratatui::Terminal;
@@ -728,6 +730,10 @@ pub enum NyshMsg {
     SetCloneIdentity(String),
     /// Updates clone form `destination` field.
     SetCloneDestination(String),
+    /// Updates clone form `git_name` field.
+    SetCloneGitName(String),
+    /// Updates clone form `git_email` field.
+    SetCloneGitEmail(String),
     /// Validates [`FormState<CloneRepoInput>`] and dispatches [`CloneRepo`].
     SubmitClone,
     /// Receives [`CloneRepo`] completion.
@@ -1115,23 +1121,33 @@ impl NyshApp {
             selected.public_key.clone()
         };
 
-        let profile_summary = match self.config.identity_profile(&selected.alias) {
-            Some(profile) if !profile.is_empty() => format!(
-                "{} <{}>",
-                profile.git_name.as_deref().unwrap_or("(unset)"),
-                profile.git_email.as_deref().unwrap_or("unset")
-            ),
-            _ => String::from("(not configured — press [p])"),
-        };
-
-        let profile_color = if self
+        let stored_profile = self
             .config
             .identity_profile(&selected.alias)
-            .is_some_and(|p| !p.is_empty())
-        {
-            theme.palette.success
+            .filter(|p| !p.is_empty());
+
+        let (profile_summary, profile_color) = if let Some(profile) = stored_profile {
+            (
+                format!(
+                    "{} <{}>",
+                    profile.git_name.as_deref().unwrap_or("(unset)"),
+                    profile.git_email.as_deref().unwrap_or("unset")
+                ),
+                theme.palette.success,
+            )
+        } else if let Some(pub_email) = selected.public_key_email() {
+            (
+                format!(
+                    "{} <{pub_email}> (auto — [p] to edit)",
+                    selected.suggested_git_name()
+                ),
+                theme.palette.info,
+            )
         } else {
-            theme.palette.fg_muted
+            (
+                String::from("(not configured — press [p])"),
+                theme.palette.fg_muted,
+            )
         };
 
         let status_color = match &selected.auth_status {
@@ -1211,6 +1227,9 @@ impl NyshApp {
         let default_alias = self.config.default_identity().map(ToOwned::to_owned);
         let header_right = match &default_alias {
             Some(def) => format!("default: {def} • {} keys", self.identities.len()),
+            None if !self.identities.is_empty() => {
+                format!("no default ([s] set) • {} keys", self.identities.len())
+            }
             None => format!("{} keys", self.identities.len()),
         };
         let right_width = (header_right.len() as u16).max(12);
@@ -1778,6 +1797,34 @@ impl NyshApp {
                 password: false,
                 error: self.clone_form.first_field_error("destination"),
                 on_change: ctx.callback(NyshMsg::SetCloneDestination),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+
+        let git_name_field = self.render_form_field(
+            FormFieldSpec {
+                key: "clone-git-name",
+                label: "Git user.name (local repo config):",
+                placeholder: "e.g. Nyverune",
+                value: vals.git_name.as_deref().unwrap_or(""),
+                password: false,
+                error: self.clone_form.first_field_error("git_name"),
+                on_change: ctx.callback(NyshMsg::SetCloneGitName),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+
+        let git_email_field = self.render_form_field(
+            FormFieldSpec {
+                key: "clone-git-email",
+                label: "Git user.email (local repo config):",
+                placeholder: "e.g. dev@company.com",
+                value: vals.git_email.as_deref().unwrap_or(""),
+                password: false,
+                error: self.clone_form.first_field_error("git_email"),
+                on_change: ctx.callback(NyshMsg::SetCloneGitEmail),
                 on_submit: submit,
             },
             theme,
@@ -1793,25 +1840,29 @@ impl NyshApp {
         let preview_line = match (vals.url.trim(), effective_alias) {
             ("", _) => String::from(" Preview: enter a Git URL to see the rewritten SSH remote"),
             (url, Some(alias)) => {
-                let ssh_user = self
-                    .identities
-                    .iter()
-                    .find(|id| id.alias == alias)
-                    .map_or("git", |id| id.user.as_str());
+                let matched_id = self.identities.iter().find(|id| id.alias == alias);
+                let ssh_user = matched_id.map_or("git", |id| id.user.as_str());
                 match rewrite_remote_url(url, alias, ssh_user) {
                     Ok(rewritten) => {
-                        let author = self
-                            .config
-                            .identity_profile(alias)
-                            .filter(|p| !p.is_empty())
-                            .map(|p| {
-                                format!(
-                                    " | Author: {} <{}>",
-                                    p.git_name.as_deref().unwrap_or("unset"),
-                                    p.git_email.as_deref().unwrap_or("unset")
-                                )
-                            })
-                            .unwrap_or_default();
+                        let (resolved_name, resolved_email) = if let Some(id) = matched_id {
+                            resolve_identity_authorship(
+                                id,
+                                &self.config,
+                                vals.git_name.as_deref(),
+                                vals.git_email.as_deref(),
+                            )
+                        } else {
+                            (vals.git_name.clone(), vals.git_email.clone())
+                        };
+                        let author = if resolved_name.is_some() || resolved_email.is_some() {
+                            format!(
+                                " | Author: {} <{}>",
+                                resolved_name.as_deref().unwrap_or("unset"),
+                                resolved_email.as_deref().unwrap_or("unset")
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(" Preview: {rewritten}{author}")
                     }
                     Err(_) => String::from(" Preview: enter a valid SSH or HTTPS Git URL"),
@@ -1842,6 +1893,8 @@ impl NyshApp {
             .child_with(field_height("url"), url_field)
             .child_with(field_height("identity"), identity_field)
             .child_with(field_height("destination"), dest_field)
+            .child_with(field_height("git_name"), git_name_field)
+            .child_with(field_height("git_email"), git_email_field)
             .child(Divider::new())
             .child_with(
                 Constraint::Length(1),
@@ -1946,7 +1999,7 @@ impl Component for NyshApp {
 
         let clone_form = FormState::new(CloneRepoInput::default())
             .with_trigger(ValidationTrigger::OnSubmit)
-            .with_fields(&["url", "identity", "destination"]);
+            .with_fields(&["url", "identity", "destination", "git_name", "git_email"]);
 
         let profile_form = FormState::new(ConfigureIdentityProfileInput::default())
             .with_trigger(ValidationTrigger::OnSubmit)
@@ -2000,6 +2053,14 @@ impl Component for NyshApp {
                 self.identities = list.identities;
                 self.clamp_selection();
                 self.sync_config_from_store(ctx);
+                if self.config.default_identity().is_none()
+                    && !self.identities.is_empty()
+                    && self.status_message.as_str() == "Ready"
+                {
+                    self.status_message = SharedStr::Static(
+                        "No default SSH identity set — press [s] to set selected as default",
+                    );
+                }
                 ShouldRender::Yes
             }
             NyshMsg::ListLoaded(Err(err)) => {
@@ -2305,17 +2366,25 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::OpenCloneView => {
+                let default_or_selected = self
+                    .config
+                    .default_identity()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.selected_identity().map(|id| id.alias.clone()));
+                let (initial_name, initial_email) = default_or_selected
+                    .as_deref()
+                    .and_then(|alias| self.identities.iter().find(|id| id.alias == alias))
+                    .map(|id| resolve_identity_authorship(id, &self.config, None, None))
+                    .unwrap_or((None, None));
                 let initial = CloneRepoInput {
-                    identity: self
-                        .config
-                        .default_identity()
-                        .map(ToOwned::to_owned)
-                        .or_else(|| self.selected_identity().map(|id| id.alias.clone())),
+                    identity: default_or_selected,
+                    git_name: initial_name,
+                    git_email: initial_email,
                     ..Default::default()
                 };
                 self.clone_form = FormState::new(initial)
                     .with_trigger(ValidationTrigger::OnSubmit)
-                    .with_fields(&["url", "identity", "destination"]);
+                    .with_fields(&["url", "identity", "destination", "git_name", "git_email"]);
                 let _ = self.router.push(NyshRoute::Clone);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::Static("Cloning repository with SSH identity");
@@ -2327,9 +2396,26 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneIdentity(val) => {
+                let trimmed = val.trim().to_string();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.clone_form
                     .set_field("identity", |v| &v.identity, |v| &mut v.identity, opt);
+                if let Some(matched) = self.identities.iter().find(|id| id.alias == trimmed) {
+                    let (auto_name, auto_email) =
+                        resolve_identity_authorship(matched, &self.config, None, None);
+                    self.clone_form.set_field(
+                        "git_name",
+                        |v| &v.git_name,
+                        |v| &mut v.git_name,
+                        auto_name,
+                    );
+                    self.clone_form.set_field(
+                        "git_email",
+                        |v| &v.git_email,
+                        |v| &mut v.git_email,
+                        auto_email,
+                    );
+                }
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneDestination(val) => {
@@ -2340,6 +2426,18 @@ impl Component for NyshApp {
                     |v| &mut v.destination,
                     opt,
                 );
+                ShouldRender::Yes
+            }
+            NyshMsg::SetCloneGitName(val) => {
+                let opt = if val.is_empty() { None } else { Some(val) };
+                self.clone_form
+                    .set_field("git_name", |v| &v.git_name, |v| &mut v.git_name, opt);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetCloneGitEmail(val) => {
+                let opt = if val.is_empty() { None } else { Some(val) };
+                self.clone_form
+                    .set_field("git_email", |v| &v.git_email, |v| &mut v.git_email, opt);
                 ShouldRender::Yes
             }
             NyshMsg::SubmitClone => match self.clone_form.submit() {
@@ -2357,11 +2455,15 @@ impl Component for NyshApp {
             },
             NyshMsg::CloneFinished(Ok(result)) => {
                 self.clone_form.reset();
+                self.sync_config_from_store(ctx);
                 let _ = self.router.replace(NyshRoute::Identities);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::from(format!(
-                    "Cloned `{}` using `{}`",
-                    result.destination, result.identity_alias
+                    "Cloned `{}` using `{}` ({} <{}>)",
+                    result.destination,
+                    result.identity_alias,
+                    result.configured_git_name.as_deref().unwrap_or("unset"),
+                    result.configured_git_email.as_deref().unwrap_or("unset")
                 ));
                 ShouldRender::Yes
             }
@@ -2379,15 +2481,12 @@ impl Component for NyshApp {
                     return ShouldRender::Yes;
                 };
                 let alias = selected.alias.clone();
-                let existing = self
-                    .config
-                    .identity_profile(&alias)
-                    .cloned()
-                    .unwrap_or_default();
+                let (default_name, default_email) =
+                    resolve_identity_authorship(selected, &self.config, None, None);
                 let initial = ConfigureIdentityProfileInput {
                     alias: alias.clone(),
-                    git_name: existing.git_name.or_else(|| Some(String::new())),
-                    git_email: existing.git_email.or_else(|| Some(String::new())),
+                    git_name: default_name.or_else(|| Some(String::new())),
+                    git_email: default_email.or_else(|| Some(String::new())),
                     clear: false,
                 };
                 self.profile_form = FormState::new(initial)
@@ -2774,6 +2873,9 @@ impl NyshTuiDriver {
     /// Mounts [`NyshApp`] into a fresh [`Runtime`] bound to `app_ctx` and `config`.
     #[must_use]
     pub fn new(app_ctx: Arc<AppContext>, config: AppConfig, initial_theme: ThemeMode) -> Self {
+        if let Some(policy) = app_ctx.service::<CliPromptPolicy>() {
+            policy.set_allowed(false);
+        }
         let initial_identities = app_ctx
             .service::<SshService>()
             .and_then(|svc| svc.list(None).ok())
