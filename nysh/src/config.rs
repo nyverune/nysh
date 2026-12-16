@@ -1,8 +1,12 @@
-use directories::ProjectDirs;
-use std::fs;
+//! Application configuration loader (`~/.config/nysh/config.toml`) and Nyverune theme
+//! palette mapping for **Nysh**.
 
-use ratatui::style::Color;
+use directories::ProjectDirs;
+use nyrui::prelude::{SemanticPalette, Theme};
+use nyrui::ratatui::style::Color;
 use serde::{Deserialize, Deserializer};
+use std::fs;
+use std::path::PathBuf;
 
 fn deserialize_hex_color<'de, D>(deserializer: D) -> Result<Color, D::Error>
 where
@@ -22,35 +26,37 @@ where
     Ok(Color::Rgb(r, g, b))
 }
 
+/// Customizable Nyverune TrueColor palette deserialized from `config.toml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ThemePalette {
+    /// Canvas background color (default `#100D16`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub bg: Color,
-
+    /// Primary foreground color (default `#F6F0FC`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub fg: Color,
-
+    /// Signature Neon Violet accent (default `#A855F7`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub accent: Color,
-
+    /// Dream Pink highlight (default `#FF5CB8`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub secondary: Color,
-
+    /// Muted metadata text (default `#8B8297`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub muted: Color,
-
+    /// Row selection / divider fill (default `#4C3268`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub selection: Color,
-
+    /// Error / destructive semantic color (default `#FF5C72`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub error: Color,
-
+    /// Warning semantic color (default `#FFC36B`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub warning: Color,
-
+    /// Success semantic color (default `#75D6A3`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub success: Color,
-
+    /// Informational semantic color (default `#72B7FF`).
     #[serde(deserialize_with = "deserialize_hex_color")]
     pub info: Color,
 }
@@ -73,32 +79,25 @@ impl Default for ThemePalette {
 }
 
 impl ThemePalette {
-    /// Converts this Nyverune palette into a [`nyrui::prelude::Theme`].
+    /// Converts this Nyverune palette into a reactive [`Theme`].
     #[must_use]
-    pub fn to_nyrui_theme(&self) -> nyrui::prelude::Theme {
-        use nyrui::ratatui::style::Color as NyruiColor;
+    pub fn to_nyrui_theme(&self) -> Theme {
+        let mut palette = SemanticPalette::dark();
+        palette.bg_primary = self.bg;
+        palette.bg_surface = Color::Rgb(24, 18, 36); // #181224
+        palette.bg_elevated = Color::Rgb(33, 24, 43); // #21182B
+        palette.fg_primary = self.fg;
+        palette.fg_muted = self.muted;
+        palette.accent = self.accent;
+        palette.selection = self.selection;
+        palette.border = Color::Rgb(46, 34, 66); // #2E2242
+        palette.border_focused = self.accent;
+        palette.success = self.success;
+        palette.warning = self.warning;
+        palette.danger = self.error;
+        palette.info = self.info;
 
-        let map = |c: Color| match c {
-            Color::Rgb(r, g, b) => NyruiColor::Rgb(r, g, b),
-            _ => NyruiColor::Reset,
-        };
-
-        let mut palette = nyrui::prelude::SemanticPalette::dark();
-        palette.bg_primary = map(self.bg);
-        palette.bg_surface = NyruiColor::Rgb(24, 18, 36); // #181224
-        palette.bg_elevated = NyruiColor::Rgb(33, 24, 43); // #21182B
-        palette.fg_primary = map(self.fg);
-        palette.fg_muted = map(self.muted);
-        palette.accent = map(self.accent);
-        palette.selection = map(self.selection);
-        palette.border = NyruiColor::Rgb(46, 34, 66); // #2E2242
-        palette.border_focused = map(self.accent);
-        palette.success = map(self.success);
-        palette.warning = map(self.warning);
-        palette.danger = map(self.error);
-        palette.info = map(self.info);
-
-        nyrui::prelude::Theme::from_palette(palette)
+        Theme::from_palette(palette)
     }
 }
 
@@ -107,22 +106,24 @@ impl ThemePalette {
 pub fn default_ssh_config_path() -> String {
     home::home_dir()
         .map(|h| h.join(".ssh").join("config"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".ssh/config"))
+        .unwrap_or_else(|| PathBuf::from(".ssh/config"))
         .to_string_lossy()
         .into_owned()
 }
 
+/// Top-level Nysh user configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    /// Application display name.
     #[serde(skip)]
     pub app_name: String,
-
+    /// Active Nyverune color palette.
     #[serde(default)]
     pub theme: ThemePalette,
-
+    /// Path to the user's OpenSSH config file (`~/.ssh/config`).
     #[serde(default = "default_ssh_config_path")]
     pub ssh_config: String,
-
+    /// Package version string.
     #[serde(skip)]
     pub version: String,
 }
@@ -130,7 +131,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            app_name: "Nysh".to_string(),
+            app_name: String::from("Nysh"),
             theme: ThemePalette::default(),
             ssh_config: default_ssh_config_path(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -138,12 +139,13 @@ impl Default for AppConfig {
     }
 }
 
+/// Loads `~/.config/nysh/config.toml` when present, falling back cleanly to defaults.
+#[must_use]
 pub fn load_config() -> AppConfig {
     let mut config = AppConfig::default();
 
     if let Some(proj_dirs) = ProjectDirs::from("com", "nyverune", "nysh") {
-        let config_dir = proj_dirs.config_dir();
-        let config_path = config_dir.join("config.toml");
+        let config_path = proj_dirs.config_dir().join("config.toml");
 
         if let Ok(content) = fs::read_to_string(&config_path) {
             match toml::from_str::<AppConfig>(&content) {
@@ -153,10 +155,9 @@ pub fn load_config() -> AppConfig {
                         config.ssh_config = loaded.ssh_config;
                     }
                 }
-                Err(e) => eprintln!(
-                    "Config parse error {}: {}. Using defaults.",
-                    config_path.display(),
-                    e
+                Err(err) => eprintln!(
+                    "Config parse error {}: {err}. Using defaults.",
+                    config_path.display()
                 ),
             }
         }
