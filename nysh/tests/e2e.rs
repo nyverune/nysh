@@ -1,0 +1,495 @@
+//! End-to-end integration tests for **Nysh** using isolated temporary SSH directories
+//! (never touching the user's real `~/.ssh`):
+//! - OpenSSH config parsing, safe alias removal preserving private keys, and auth classification
+//! - Headless CLI subcommands (`list`, `create`, `delete`), formats (`table`, `plain`, `json`),
+//!   and deterministic RFC-0002 exit codes
+//! - Interactive TUI `TestBackend` snapshots covering `Router`, `DataTable`, Details panel,
+//!   `FormState` validation, focus-trapping `OverlayManager` modals, `CommandPalette` (`Ctrl+P`),
+//!   and runtime Nyverune/Light theme switching
+
+use nyrui::prelude::*;
+use nysh::build_application;
+use nysh::config::AppConfig;
+use nysh::domain::{
+    AuthStatus, SshService, classify_ssh_auth_output, parse_ssh_config, remove_host_block,
+};
+use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempSshEnv {
+    dir: PathBuf,
+}
+
+impl TempSshEnv {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("nysh_test_{tag}_{pid}_{n}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp ssh dir");
+        Self { dir }
+    }
+
+    fn service(&self) -> SshService {
+        SshService::from_ssh_dir(&self.dir)
+    }
+
+    fn config(&self) -> AppConfig {
+        AppConfig {
+            ssh_config: self.dir.join("config").to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        }
+    }
+
+    fn seed_identity(&self, alias: &str, host_name: &str, pub_line: &str) {
+        let key_path = self.dir.join(format!("id_ed25519_{alias}"));
+        let pub_path = self.dir.join(format!("id_ed25519_{alias}.pub"));
+        fs::write(&key_path, "FAKE PRIVATE KEY FOR TEST\n").expect("write test key");
+        fs::write(&pub_path, format!("{pub_line}\n")).expect("write test pub key");
+
+        let config_path = self.dir.join("config");
+        let mut existing = fs::read_to_string(&config_path).unwrap_or_default();
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(&format!(
+            "Host {alias}\n    HostName {host_name}\n    User git\n    IdentityFile {}\n    IdentitiesOnly yes\n\n",
+            key_path.display()
+        ));
+        fs::write(&config_path, existing).expect("write test ssh config");
+    }
+
+    fn key_path(&self, alias: &str) -> PathBuf {
+        self.dir.join(format!("id_ed25519_{alias}"))
+    }
+}
+
+impl Drop for TempSshEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn key(code: KeyCode) -> UiEvent {
+    UiEvent::key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> UiEvent {
+    UiEvent::key(KeyEvent::new(code, modifiers))
+}
+
+// -----------------------------------------------------------------------------
+// 1. Domain & Config Parsing Unit Tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn parses_ssh_config_skips_wildcards_and_removes_single_alias_safely() {
+    let sample = r#"
+# Global defaults
+Host *
+    AddKeysToAgent yes
+
+Host github-work
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519_work
+
+Host gitlab-personal
+    HostName gitlab.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519_personal
+"#;
+
+    let parsed = parse_ssh_config(sample, Path::new("/tmp"));
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].alias, "github-work");
+    assert_eq!(parsed[0].host_name, "github.com");
+    assert_eq!(parsed[1].alias, "gitlab-personal");
+    assert_eq!(parsed[1].host_name, "gitlab.com");
+
+    let updated = remove_host_block(sample, "github-work");
+    assert!(updated.contains("Host *"));
+    assert!(updated.contains("Host gitlab-personal"));
+    assert!(!updated.contains("Host github-work"));
+}
+
+#[test]
+fn classifies_github_and_gitlab_ssh_auth_responses() {
+    assert_eq!(
+        classify_ssh_auth_output(
+            "Hi nyverune! You've successfully authenticated, but GitHub does not provide shell access.",
+            false
+        ),
+        AuthStatus::Authenticated(String::from("nyverune"))
+    );
+    assert_eq!(
+        classify_ssh_auth_output("Welcome to GitLab, @nyverune!", true),
+        AuthStatus::Authenticated(String::from("gitlab"))
+    );
+    assert_eq!(
+        classify_ssh_auth_output("git@github.com: Permission denied (publickey).", false),
+        AuthStatus::Failed(String::from(
+            "git@github.com: Permission denied (publickey)."
+        ))
+    );
+}
+
+// -----------------------------------------------------------------------------
+// 2. Headless CLI End-to-End Tests
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cli_list_filters_hosts_and_renders_all_formats() {
+    let env = TempSshEnv::new("cli_list");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWorkKey dev@work.example",
+    );
+    env.seed_identity(
+        "gitlab-personal",
+        "gitlab.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPersonalKey me@personal.example",
+    );
+
+    // JSON with --host filter
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "list", "--host", "github"],
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("\"github-work\""), "json:\n{json}");
+    assert!(!json.contains("\"gitlab-personal\""), "json:\n{json}");
+
+    // Table format via `ls` alias
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "ls"],
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let table = String::from_utf8_lossy(&stdout);
+    assert!(table.contains("ALIAS\tHOSTNAME\tTYPE"), "table:\n{table}");
+    assert!(table.contains("github-work"), "table:\n{table}");
+    assert!(table.contains("gitlab-personal"), "table:\n{table}");
+
+    // Plain format
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "plain", "list"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let plain = String::from_utf8_lossy(&stdout);
+    assert!(
+        plain.contains("github-work\tgithub.com\ted25519"),
+        "plain:\n{plain}"
+    );
+}
+
+#[tokio::test]
+async fn cli_create_delete_and_error_exit_codes_preserve_private_keys() {
+    let env = TempSshEnv::new("cli_crud");
+
+    // Validation failure -> EX_DATAERR (65)
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "create",
+                "--alias",
+                "bad alias*",
+                "--email",
+                "invalid-email",
+                "--algorithm",
+                "md5",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+    let err_text = String::from_utf8_lossy(&stderr);
+    assert!(err_text.contains("alias"), "stderr:\n{err_text}");
+    assert!(err_text.contains("email"), "stderr:\n{err_text}");
+    assert!(err_text.contains("algorithm"), "stderr:\n{err_text}");
+
+    // Real Ed25519 key generation via ssh-keygen
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "plain",
+                "create",
+                "--alias",
+                "github-ci",
+                "--host-name",
+                "github.com",
+                "--email",
+                "ci@nyverune.dev",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(String::from_utf8_lossy(&stdout).contains("github-ci\tgithub.com\ted25519"));
+    assert!(env.key_path("github-ci").exists());
+
+    // Duplicate alias -> Conflict (3)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "create",
+                "--alias",
+                "github-ci",
+                "--email",
+                "ci@nyverune.dev",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(3));
+
+    // Delete alias removes config block but preserves key files on disk
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "plain", "delete", "github-ci"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&stdout).contains("github-ci"));
+    assert!(
+        env.key_path("github-ci").exists(),
+        "private key on disk must NEVER be deleted automatically"
+    );
+
+    // Missing alias -> NotFound (2)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "delete", "missing-alias"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(2));
+}
+
+#[test]
+fn compiled_nysh_binary_help_runs_headlessly() {
+    let bin = env!("CARGO_BIN_EXE_nysh");
+    let output = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("spawn nysh binary");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("list"), "help:\n{stdout}");
+    assert!(stdout.contains("create"), "help:\n{stdout}");
+    assert!(stdout.contains("delete"), "help:\n{stdout}");
+    assert!(stdout.contains("test"), "help:\n{stdout}");
+}
+
+// -----------------------------------------------------------------------------
+// 3. Interactive TUI End-to-End Tests (`TestBackend` Snapshots)
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tui_renders_identities_table_and_details_panel() {
+    let env = TempSshEnv::new("tui_list");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWorkKey dev@work.example",
+    );
+
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    let snapshot = driver
+        .render_snapshot(100, 22)
+        .expect("render initial snapshot");
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("Theme: Nyverune"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(snapshot.contains("github-work"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("Details: github-work"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(snapshot.contains("ed25519"), "snapshot:\n{snapshot}");
+}
+
+#[tokio::test]
+async fn tui_create_form_validates_and_generates_identity() {
+    let env = TempSshEnv::new("tui_create");
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // Navigate to Create route via `n`
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    assert_eq!(driver.current_route(), NyshRoute::Create);
+
+    // Submit empty form via Ctrl+S -> displays shared Validate errors
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let invalid = driver
+        .render_snapshot(100, 24)
+        .expect("render validation errors");
+    assert_eq!(driver.current_route(), NyshRoute::Create);
+    assert!(
+        invalid.contains("Alias is required"),
+        "snapshot:\n{invalid}"
+    );
+    assert!(
+        invalid.contains("Email comment is required"),
+        "snapshot:\n{invalid}"
+    );
+
+    // Fill valid fields and submit -> generates real key and returns to Identities route
+    driver.send_msg(NyshMsg::SetAlias(String::from("github-tui")));
+    driver.send_msg(NyshMsg::SetHostName(String::from("github.com")));
+    driver.send_msg(NyshMsg::SetEmail(String::from("tui@nyverune.dev")));
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    let after = driver
+        .render_snapshot(100, 22)
+        .expect("render after creation");
+    assert!(after.contains("github-tui"), "snapshot:\n{after}");
+    assert!(env.key_path("github-tui").exists());
+}
+
+#[tokio::test]
+async fn tui_delete_modal_traps_focus_and_preserves_key_on_confirm() {
+    let env = TempSshEnv::new("tui_delete");
+    env.seed_identity(
+        "github-remove-me",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRemoveKey rm@nyverune.dev",
+    );
+
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+    let _ = driver.render_snapshot(100, 22).expect("initial layout");
+
+    // Open delete confirmation modal via `d`
+    driver.dispatch_event(&key(KeyCode::Char('d')));
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    let first_focus = driver.runtime.active_focus();
+    assert!(first_focus.is_some());
+
+    let modal_snap = driver.render_snapshot(100, 22).expect("modal snapshot");
+    assert!(
+        modal_snap.contains("Remove SSH Config Alias"),
+        "snapshot:\n{modal_snap}"
+    );
+    assert!(
+        modal_snap.contains("[> Remove Alias <]"),
+        "snapshot:\n{modal_snap}"
+    );
+
+    // Tab cycles inside focus trap (Remove Alias -> Cancel -> Remove Alias)
+    driver.dispatch_event(&key(KeyCode::Tab));
+    assert_ne!(driver.runtime.active_focus(), first_focus);
+    driver.dispatch_event(&key(KeyCode::Tab));
+    assert_eq!(driver.runtime.active_focus(), first_focus);
+
+    // Confirm with Enter -> alias removed, private key still on disk
+    driver.dispatch_event(&key(KeyCode::Enter));
+    driver.settle_async().await;
+
+    assert!(driver.runtime.overlays.is_empty());
+    assert!(env.service().list(None).expect("list").is_empty());
+    assert!(env.key_path("github-remove-me").exists());
+}
+
+#[tokio::test]
+async fn tui_command_palette_switches_theme_and_quit_modal_exits() {
+    let env = TempSshEnv::new("tui_palette");
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    assert_eq!(driver.theme_mode(), ThemeMode::Nyverune);
+
+    // Ctrl+P opens CommandPalette -> filter "theme" -> Enter toggles to Light
+    driver.dispatch_event(&key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    for ch in "theme".chars() {
+        driver.dispatch_event(&key(KeyCode::Char(ch)));
+    }
+    driver.dispatch_event(&key(KeyCode::Enter));
+    driver.settle_async().await;
+
+    assert!(driver.runtime.overlays.is_empty());
+    assert_eq!(driver.theme_mode(), ThemeMode::Light);
+    let light_snap = driver.render_snapshot(100, 22).expect("light snapshot");
+    assert!(
+        light_snap.contains("Theme: Light"),
+        "snapshot:\n{light_snap}"
+    );
+
+    // `q` opens focus-trapping Quit modal -> `y` confirms exit
+    driver.dispatch_event(&key(KeyCode::Char('q')));
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    assert!(!driver.should_quit());
+
+    driver.dispatch_event(&key(KeyCode::Char('y')));
+    assert!(driver.should_quit());
+}
