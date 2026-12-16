@@ -48,15 +48,15 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 - [x] Avoid overwriting existing keys or unrelated SSH configuration (preserves `Host *` and comments).
 - [x] Provide clear validation errors and focus-trapping confirmations for destructive actions (never deletes private keys on disk).
 
-### v0.2 — Git Repository Integration (Next)
+### v0.2 — Git Repository Integration (Complete)
 
-- [ ] Detect the current Git repository.
-- [ ] Display its remote URL and SSH host alias.
-- [ ] Associate a repository with a selected identity.
-- [ ] Update a remote URL after showing the proposed change and requesting confirmation.
-- [ ] Clone repositories using a selected identity (or the configured default identity) and automatically configure local Git authorship (`user.name` and `user.email`) for the cloned repo.
-- [ ] Store a default SSH identity and per-identity Git authorship metadata (`git_name`, `git_email`) in `config.toml`.
-- [ ] Diagnose common Git remote and SSH authentication issues.
+- [x] Detect the current Git repository (`nysh repo` / `g`).
+- [x] Display its remote URL and SSH host alias (including protocol detection and matched identity).
+- [x] Associate a repository with a selected identity (`nysh assign <alias>` / `a`).
+- [x] Update a remote URL after showing the proposed change and requesting confirmation (`--yes` in CLI, focus-trapping confirmation modal in TUI).
+- [x] Clone repositories using a selected identity (or the configured default identity) and automatically configure local Git authorship (`user.name` and `user.email`) for the cloned repo (`nysh clone <url> [--identity <alias>]` / `k`).
+- [x] Store a default SSH identity and per-identity Git authorship metadata (`git_name`, `git_email`) in `config.toml` (`nysh default`, `nysh profile` / `s`, `p`).
+- [x] Diagnose common Git remote and SSH authentication issues (`nysh diagnose` / `nysh doctor`, `--test-auth`, and live Repo view diagnostics).
 
 ### v0.3 — CLI, Configuration & Polish
 
@@ -101,11 +101,18 @@ The **headless CLI** (never enters raw terminal mode or allocates the TUI arena)
 ```bash
 nysh list --format table
 nysh list --host github --format json
-nysh create --alias github-work --host-name github.com --email dev@company.com
-nysh import --alias github-personal --key-path ~/.ssh/id_ed25519 --host-name github.com
+nysh create --alias github-work --host-name github.com --email dev@company.com --git-name "Nyverune Work" --git-email dev@company.com
+nysh import --alias github-personal --key-path ~/.ssh/id_ed25519 --host-name github.com --default
+nysh default github-personal               # set default SSH identity in config.toml
+nysh profile github-work --git-name "Nyverune Work" --git-email dev@company.com
+nysh repo --format table                   # detect current Git repo, remotes, SSH alias & diagnostics
+nysh assign github-work                    # preview remote URL & local Git authorship changes
+nysh assign github-work --yes              # confirm and apply remote URL & local authorship update
+nysh clone git@github.com:org/repo.git     # clone using default_identity (or --identity <alias>) & set local Git author
+nysh diagnose --test-auth                  # diagnose Git remote, authorship, key health & live SSH auth
 nysh inspect --format table
 nysh test github-work
-nysh delete github-work        # removes only ~/.ssh/config alias; preserves private keys
+nysh delete github-work                    # removes only ~/.ssh/config alias; preserves private keys
 ```
 
 The **interactive TUI** launches when invoked with no subcommand:
@@ -114,7 +121,7 @@ The **interactive TUI** launches when invoked with no subcommand:
 nysh
 ```
 
-Interactive shortcuts include `n` (new identity form with `FormState` validation), `i` (import existing private key), `v` (inspect SSH config & untracked keys), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
+Interactive shortcuts include `n` (new identity form with `FormState` validation), `i` (import existing private key), `g` (inspect current Git repository, diagnostics & confirmed remote assignment via `a`), `k` (identity-aware `git clone` with live SSH URL preview), `p` (edit per-identity Git authorship profile), `s` (set selected identity as default), `v` (inspect SSH config & untracked keys), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
 
 ## Example: Multiple GitHub Accounts
 
@@ -141,11 +148,11 @@ git clone git@github-personal:username/repository.git
 git clone git@github-work:company/repository.git
 ```
 
-For an existing repository, Nysh can help update its remote to use the intended alias. Before making the change, it should display the resulting URL and request confirmation.
+For an existing repository, Nysh displays the proposed remote URL and local Git authorship changes and requires explicit confirmation before applying them (`nysh assign <alias>` previews; `--yes` or the TUI confirmation modal applies).
 
-> **Planned (`v0.2`) — Identity-Aware Cloning:** `nysh clone <repo-url> [--identity <alias>]` will rewrite the SSH host to the selected identity (falling back to `default_identity` in `config.toml` when `--identity` is omitted), clone the repository, and automatically configure local `git config user.name` and `git config user.email` from that identity's profile.
+For cloning, `nysh clone <repo-url> [--identity <alias>]` rewrites the SSH host to the selected identity (falling back to `default_identity` in `config.toml` when `--identity` is omitted), clones the repository using the configured SSH config, and automatically sets local `git config user.name` and `git config user.email` from that identity's profile.
 
-SSH authentication and Git commit authorship are separate concerns. The SSH identity determines authentication, while the name and email recorded in commits are configured per repository in Git (which Nysh `v0.2` automates during `clone`).
+SSH authentication and Git commit authorship are separate concerns. The SSH identity determines authentication, while the name and email recorded in commits are configured per repository in Git (which Nysh automates during `clone` and `assign`).
 
 ## Interface Direction
 
@@ -222,7 +229,7 @@ Nysh does not require the GitHub API for its core SSH workflows. SSH and local G
 
 ## Architecture
 
-Nysh uses [`nyrui`](https://github.com/nyverune/nyrui)'s dual-interface architecture (**RFC-0002**) so both CLI subcommands and interactive TUI views dispatch the exact same validated `#[action]` definitions against `SshService`:
+Nysh uses [`nyrui`](https://github.com/nyverune/nyrui)'s dual-interface architecture (**RFC-0002**) so both CLI subcommands and interactive TUI views dispatch the exact same validated `#[action]` definitions against `SshService`, `GitService`, and `ConfigStore`:
 
 ```text
 ┌─────────────┐     ┌─────────────┐
@@ -231,13 +238,11 @@ Nysh uses [`nyrui`](https://github.com/nyverune/nyrui)'s dual-interface architec
        │                   │
        └─────────┬─────────┘
                  │  #[action] + Validate
-          ┌──────▼──────┐
-          │ SshService  │
-          └──────┬──────┘
-                 │
-       ┌─────────┼─────────┐
-       │         │         │
-  ~/.ssh/config ssh-keygen Config
+  ┌──────────────┼──────────────┐
+  ▼              ▼              ▼
+SshService   GitService    ConfigStore
+  │              │              │
+~/.ssh/config   git CLI    config.toml
 ```
 
 ## Development Approach
