@@ -792,6 +792,22 @@ async fn tui_arrow_keys_navigate_datatable_and_forms_immediately_on_boot() {
     let snap2 = driver.render_snapshot(100, 22).expect("snap2");
     assert!(snap2.contains("Details: gitlab-third"), "snap2:\n{snap2}");
 
+    // Down arrow past the last identity wraps cyclically back to the first
+    driver.dispatch_event(&key(KeyCode::Down));
+    let snap_wrap_down = driver.render_snapshot(100, 22).expect("snap_wrap_down");
+    assert!(
+        snap_wrap_down.contains("Details: github-first"),
+        "expected wrap-around to first identity:\n{snap_wrap_down}"
+    );
+
+    // Up arrow from the first identity wraps cyclically back to the last
+    driver.dispatch_event(&key(KeyCode::Up));
+    let snap_wrap_up = driver.render_snapshot(100, 22).expect("snap_wrap_up");
+    assert!(
+        snap_wrap_up.contains("Details: gitlab-third"),
+        "expected wrap-around to last identity:\n{snap_wrap_up}"
+    );
+
     // Up arrow moves back to second identity
     driver.dispatch_event(&key(KeyCode::Up));
     let snap3 = driver.render_snapshot(100, 22).expect("snap3");

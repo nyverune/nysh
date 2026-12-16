@@ -10,7 +10,7 @@ edition = "2024"
 arboard = { version = "3.4", features = ["wayland-data-control"] }
 directories = "6.0.0"
 home = "0.5.12"
-nyrui = "0.1"
+nyrui = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive", "strum_macros"] }
 strum_macros = "0.28.0"

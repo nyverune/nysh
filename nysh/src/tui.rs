@@ -889,6 +889,7 @@ impl NyshApp {
                     .accessor(|item: &SshIdentity| SharedStr::from(item.auth_status.to_string())),
             )
             .selected(self.selected_index)
+            .wrap_around(true)
             .on_select(on_select)
             .on_activate(on_activate)
             .key("ssh-identities-table")
