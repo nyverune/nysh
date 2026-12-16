@@ -1,22 +1,31 @@
 //! Interactive TUI for **Nysh** built on [`nyrui`]:
-//! - [`Router<NyshRoute>`] for multi-view navigation (`Identities` <-> `Create`)
-//! - [`DataTable<SshIdentity>`] + live identity details panel (key type, public key,
-//!   host alias, fingerprint, key path, and auth status)
-//! - [`FormState<CreateIdentityInput>`] with shared `Validate` rules and masked passphrase
-//! - Focus-trapping [`OverlayManager`] modals for safe alias removal and exit confirmation
+//! - [`Router<NyshRoute>`] for multi-view navigation (`Identities`, `Create`, `Import`,
+//!   `Inspect`, `Repo`, `Clone`, `Profile`)
+//! - [`DataTable<SshIdentity>`] + live identity details panel (key type, fingerprint, public key,
+//!   host alias, Git authorship profile, key path, default status, and auth status)
+//! - Git repository inspection, remote URL & SSH alias detection, diagnostics, and
+//!   focus-trapping confirmation modal before modifying any Git remote URL
+//! - Identity-aware repository cloning form with live rewritten SSH URL preview
+//! - Per-identity Git authorship profile editing and default SSH identity persistence
+//! - [`FormState`] validation shared with the headless CLI
 //! - [`CommandPalette`] (`Ctrl+P`), clipboard copy (`c`), SSH auth check (`t`), and
 //!   runtime Nyverune/Light [`Theme`] switching (`Ctrl+T`)
-//! - Contextual [`StatusBar`] powered by `hints_from_keymap`
 
 use crate::actions::{
-    CreateIdentity, CreateIdentityInput, DeleteIdentity, DeleteIdentityInput, ImportIdentity,
-    ImportIdentityInput, InspectSshConfig, InspectSshConfigInput, ListIdentities,
-    ListIdentitiesInput, TestIdentity, TestIdentityInput,
+    AssignRepoIdentity, AssignRepoIdentityInput, CloneRepo, CloneRepoInput,
+    ConfigureIdentityProfile, ConfigureIdentityProfileInput, CreateIdentity, CreateIdentityInput,
+    DeleteIdentity, DeleteIdentityInput, DiagnoseRepo, DiagnoseRepoInput, ImportIdentity,
+    ImportIdentityInput, InspectGitRepo, InspectGitRepoInput, InspectSshConfig,
+    InspectSshConfigInput, ListIdentities, ListIdentitiesInput, SetDefaultIdentity,
+    SetDefaultIdentityInput, TestIdentity, TestIdentityInput,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigStore};
 use crate::domain::{
-    AuthCheckResult, AuthStatus, IdentityList, RemovedIdentity, SshIdentity, SshInspection,
-    SshService,
+    AuthCheckResult, AuthStatus, DefaultIdentityInfo, IdentityList, IdentityProfileInfo,
+    RemovedIdentity, SshIdentity, SshInspection, SshService,
+};
+use crate::git::{
+    CloneRepoResult, DiagnosticSeverity, GitRepoInspection, RepoAssignmentPlan, rewrite_remote_url,
 };
 use nyrui::crossterm::event;
 use nyrui::prelude::*;
@@ -48,6 +57,12 @@ pub enum NyshRoute {
     Import,
     /// SSH configuration and untracked-key inspector view.
     Inspect,
+    /// Current Git repository inspection, remote assignment, and diagnostics view.
+    Repo,
+    /// Identity-aware Git repository clone form with rewritten SSH URL preview.
+    Clone,
+    /// Per-identity Git authorship (`git_name`, `git_email`) profile editor.
+    Profile,
 }
 
 impl NyshRoute {
@@ -60,6 +75,9 @@ impl NyshRoute {
             Self::Create => "create",
             Self::Import => "import",
             Self::Inspect => "inspect",
+            Self::Repo => "repo",
+            Self::Clone => "clone",
+            Self::Profile => "profile",
         }
     }
 
@@ -72,6 +90,9 @@ impl NyshRoute {
             Self::Create => "New SSH Identity",
             Self::Import => "Import Existing SSH Key",
             Self::Inspect => "SSH Config & Key Inspector",
+            Self::Repo => "Git Repository Integration",
+            Self::Clone => "Clone Repository with Identity",
+            Self::Profile => "Identity Git Authorship Profile",
         }
     }
 }
@@ -142,15 +163,33 @@ pub enum NyshShortcut {
     ImportExisting,
     /// Navigate to SSH config & key inspector (`v`).
     InspectConfig,
+    /// Navigate to current Git repository view (`g`).
+    InspectRepo,
+    /// Navigate to identity-aware clone form (`k`).
+    CloneRepo,
+    /// Navigate to Git authorship profile editor for selected identity (`p`).
+    EditProfile,
+    /// Mark selected identity as default SSH identity (`s`).
+    SetDefault,
     /// Copy selected public key to clipboard (`c`).
     CopyPublicKey,
     /// Run `ssh -T` authentication test for selected identity (`t`).
     TestAuth,
     /// Open safe alias removal confirmation modal (`d`).
     DeleteSelected,
+    /// Assign selected SSH identity to the current Git repository (`a` in Repo view).
+    AssignRepo,
+    /// Cycle candidate identity to assign (`Left` / `Right` in Repo view).
+    PrevAssignIdentity,
+    /// Cycle candidate identity to assign (`Right` in Repo view).
+    NextAssignIdentity,
+    /// Run live SSH auth diagnosis in Repo view (`t` in Repo view).
+    DiagnoseRepoAuth,
+    /// Refresh current Repo view (`r` in Repo view).
+    RefreshRepo,
     /// Toggle Nyverune / Light theme at runtime (`Ctrl+T`).
     ToggleTheme,
-    /// Submit create identity form (`Ctrl+S`).
+    /// Submit active form (`Ctrl+S`).
     SubmitForm,
     /// Return to identities list (`Esc`).
     BackToList,
@@ -170,11 +209,19 @@ impl NyshShortcut {
             Self::CreateNew => "New",
             Self::ImportExisting => "Import",
             Self::InspectConfig => "Inspect",
+            Self::InspectRepo => "Repo",
+            Self::CloneRepo => "Clone",
+            Self::EditProfile => "Profile",
+            Self::SetDefault => "Default",
             Self::CopyPublicKey => "Copy PubKey",
             Self::TestAuth => "Test Auth",
             Self::DeleteSelected => "Remove",
+            Self::AssignRepo => "Assign",
+            Self::PrevAssignIdentity | Self::NextAssignIdentity => "Identity",
+            Self::DiagnoseRepoAuth => "Test Auth",
+            Self::RefreshRepo => "Refresh",
             Self::ToggleTheme => "Theme",
-            Self::SubmitForm => "Create",
+            Self::SubmitForm => "Submit",
             Self::BackToList => "Back",
             Self::RequestQuit => "Quit",
             Self::ForceQuit => "Quit",
@@ -189,6 +236,7 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         .bind_in(KeyScope::Global, "ctrl+t", NyshShortcut::ToggleTheme)
         .bind_in(KeyScope::Global, "ctrl+c", NyshShortcut::ForceQuit)
         .bind_in(KeyScope::Global, "ctrl+q", NyshShortcut::ForceQuit)
+        // Identities view
         .bind_in(
             KeyScope::View(NyshRoute::Identities.view_scope()),
             "n",
@@ -203,6 +251,26 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             KeyScope::View(NyshRoute::Identities.view_scope()),
             "v",
             NyshShortcut::InspectConfig,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "g",
+            NyshShortcut::InspectRepo,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "k",
+            NyshShortcut::CloneRepo,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "p",
+            NyshShortcut::EditProfile,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "s",
+            NyshShortcut::SetDefault,
         )
         .bind_in(
             KeyScope::View(NyshRoute::Identities.view_scope()),
@@ -224,6 +292,7 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             "q",
             NyshShortcut::RequestQuit,
         )
+        // Create form
         .bind_in(
             KeyScope::View(NyshRoute::Create.view_scope()),
             "ctrl+s",
@@ -234,6 +303,7 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             "esc",
             NyshShortcut::BackToList,
         )
+        // Import form
         .bind_in(
             KeyScope::View(NyshRoute::Import.view_scope()),
             "ctrl+s",
@@ -244,6 +314,29 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             "esc",
             NyshShortcut::BackToList,
         )
+        // Clone form
+        .bind_in(
+            KeyScope::View(NyshRoute::Clone.view_scope()),
+            "ctrl+s",
+            NyshShortcut::SubmitForm,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Clone.view_scope()),
+            "esc",
+            NyshShortcut::BackToList,
+        )
+        // Profile form
+        .bind_in(
+            KeyScope::View(NyshRoute::Profile.view_scope()),
+            "ctrl+s",
+            NyshShortcut::SubmitForm,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Profile.view_scope()),
+            "esc",
+            NyshShortcut::BackToList,
+        )
+        // Inspect view
         .bind_in(
             KeyScope::View(NyshRoute::Inspect.view_scope()),
             "esc",
@@ -251,6 +344,42 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         )
         .bind_in(
             KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "q",
+            NyshShortcut::BackToList,
+        )
+        // Git Repo view
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "a",
+            NyshShortcut::AssignRepo,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "left",
+            NyshShortcut::PrevAssignIdentity,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "right",
+            NyshShortcut::NextAssignIdentity,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "t",
+            NyshShortcut::DiagnoseRepoAuth,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "r",
+            NyshShortcut::RefreshRepo,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "esc",
+            NyshShortcut::BackToList,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
             "q",
             NyshShortcut::BackToList,
         )
@@ -353,7 +482,7 @@ impl Component for ModalButtonComponent {
         };
         TextNode::new(text)
             .style(style)
-            .constraint(Constraint::Length(20))
+            .constraint(Constraint::Length(22))
             .into_node()
     }
 }
@@ -368,7 +497,7 @@ fn modal_button(label: &'static str, danger: bool, on_press: Callback<()>) -> Ui
         NodeKey::Explicit(Key::from(label)),
     );
     desc.focus.focusable = Some(true);
-    desc.constraint = Some(Constraint::Length(20));
+    desc.constraint = Some(Constraint::Length(22));
     UiNode::Component(desc)
 }
 
@@ -445,8 +574,13 @@ impl Component for ConfirmModal {
     fn render(&self, props: &Self::Props, ctx: &RenderContext<Self>) -> UiNode {
         let theme = ctx.theme();
 
-        Panel::new()
-            .danger()
+        let panel = if props.danger {
+            Panel::new().danger()
+        } else {
+            Panel::new()
+        };
+
+        panel
             .title_centered(props.title.clone())
             .padding(Padding::symmetric(1, 2))
             .child(
@@ -517,7 +651,7 @@ impl NyshAppStatus {
 /// Props for [`NyshApp`].
 #[derive(Clone, Debug, Default)]
 pub struct NyshAppProps {
-    /// Application config (theme + SSH config path).
+    /// Application config (theme + SSH config path + identity profiles + default identity).
     pub config: AppConfig,
     /// Initial identity snapshot for immediate first render.
     pub initial_identities: Vec<SshIdentity>,
@@ -550,6 +684,12 @@ pub enum NyshMsg {
     TestSelected,
     /// Receives [`TestIdentity`] completion.
     TestFinished(Result<AuthCheckResult, AppError>),
+    /// Sets the selected identity as `ssh.default_identity` in `config.toml`.
+    SetSelectedAsDefault,
+    /// Clears `ssh.default_identity` in `config.toml`.
+    ClearDefaultIdentity,
+    /// Receives [`SetDefaultIdentity`] completion.
+    DefaultIdentityFinished(Result<DefaultIdentityInfo, AppError>),
     /// Pushes [`NyshRoute::Create`] onto [`Router`].
     OpenCreateView,
     /// Pushes [`NyshRoute::Import`] onto [`Router`].
@@ -558,6 +698,50 @@ pub enum NyshMsg {
     OpenInspectView,
     /// Receives [`InspectSshConfig`] completion.
     InspectLoaded(Result<SshInspection, AppError>),
+    /// Pushes [`NyshRoute::Repo`] onto [`Router`] and dispatches [`InspectGitRepo`].
+    OpenRepoView,
+    /// Dispatches [`InspectGitRepo`] without live SSH auth test.
+    RefreshRepo,
+    /// Dispatches [`DiagnoseRepo`] with `test_auth: true`.
+    DiagnoseRepoWithAuth,
+    /// Receives [`InspectGitRepo`] or [`DiagnoseRepo`] completion.
+    RepoLoaded(Result<GitRepoInspection, AppError>),
+    /// Cycles candidate SSH identity backward in Repo view.
+    PrevAssignIdentity,
+    /// Cycles candidate SSH identity forward in Repo view.
+    NextAssignIdentity,
+    /// Computes preview [`RepoAssignmentPlan`] before requesting confirmation.
+    RequestAssignRepo,
+    /// Receives preview [`RepoAssignmentPlan`] and opens confirmation modal.
+    AssignPreviewLoaded(Result<RepoAssignmentPlan, AppError>),
+    /// Confirms applying the proposed Git remote URL and authorship update.
+    ConfirmAssignRepo,
+    /// Cancels the Git remote update confirmation modal.
+    CancelAssignRepo,
+    /// Receives applied [`RepoAssignmentPlan`] completion.
+    AssignApplied(Result<RepoAssignmentPlan, AppError>),
+    /// Pushes [`NyshRoute::Clone`] onto [`Router`].
+    OpenCloneView,
+    /// Updates clone form `url` field.
+    SetCloneUrl(String),
+    /// Updates clone form `identity` field.
+    SetCloneIdentity(String),
+    /// Updates clone form `destination` field.
+    SetCloneDestination(String),
+    /// Validates [`FormState<CloneRepoInput>`] and dispatches [`CloneRepo`].
+    SubmitClone,
+    /// Receives [`CloneRepo`] completion.
+    CloneFinished(Result<CloneRepoResult, AppError>),
+    /// Pushes [`NyshRoute::Profile`] onto [`Router`] for the selected identity.
+    OpenProfileView,
+    /// Updates profile form `git_name` field.
+    SetProfileGitName(String),
+    /// Updates profile form `git_email` field.
+    SetProfileGitEmail(String),
+    /// Validates [`FormState<ConfigureIdentityProfileInput>`] and dispatches [`ConfigureIdentityProfile`].
+    SubmitProfile,
+    /// Receives [`ConfigureIdentityProfile`] completion.
+    ProfileFinished(Result<IdentityProfileInfo, AppError>),
     /// Navigates back to [`NyshRoute::Identities`].
     BackToList,
     /// Updates create form `alias` field.
@@ -588,7 +772,7 @@ pub enum NyshMsg {
     SubmitImport,
     /// Receives [`ImportIdentity`] completion.
     ImportFinished(Result<SshIdentity, AppError>),
-    /// Submits whichever form is active on the current route (`Create` or `Import`).
+    /// Submits whichever form is active on the current route (`Create`, `Import`, `Clone`, or `Profile`).
     SubmitActiveForm,
     /// Opens focus-trapping alias removal confirmation modal.
     OpenDeleteModal,
@@ -613,7 +797,7 @@ pub enum NyshMsg {
 struct FormFieldSpec<'a> {
     key: &'static str,
     label: &'static str,
-    placeholder: &'static str,
+    placeholder: &'a str,
     value: &'a str,
     password: bool,
     error: Option<&'a str>,
@@ -630,10 +814,15 @@ pub struct NyshApp {
     selected_index: usize,
     form: FormState<CreateIdentityInput>,
     import_form: FormState<ImportIdentityInput>,
+    clone_form: FormState<CloneRepoInput>,
+    profile_form: FormState<ConfigureIdentityProfileInput>,
     inspection: Option<SshInspection>,
+    repo_inspection: Option<GitRepoInspection>,
+    repo_error: Option<String>,
     theme_mode: ThemeMode,
     status_message: SharedStr,
     delete_modal: Option<(OverlayId, String)>,
+    assign_modal: Option<(OverlayId, RepoAssignmentPlan)>,
     quit_modal: Option<OverlayId>,
     keymap: Keymap<NyshShortcut>,
     status: NyshAppStatus,
@@ -652,10 +841,26 @@ impl NyshApp {
         }
     }
 
+    fn sync_config_from_store(&mut self, ctx: &ComponentContext<Self>) {
+        if let Some(app_ctx) = ctx.app_context()
+            && let Some(store) = app_ctx.service::<ConfigStore>()
+            && let Ok(snapshot) = store.snapshot()
+        {
+            self.config = snapshot;
+        }
+    }
+
     fn open_command_palette(&mut self, ctx: &mut ComponentContext<Self>) {
         let on_create = ctx.callback(|()| NyshMsg::OpenCreateView);
         let on_import = ctx.callback(|()| NyshMsg::OpenImportView);
         let on_inspect = ctx.callback(|()| NyshMsg::OpenInspectView);
+        let on_repo = ctx.callback(|()| NyshMsg::OpenRepoView);
+        let on_clone = ctx.callback(|()| NyshMsg::OpenCloneView);
+        let on_assign = ctx.callback(|()| NyshMsg::RequestAssignRepo);
+        let on_diagnose = ctx.callback(|()| NyshMsg::DiagnoseRepoWithAuth);
+        let on_profile = ctx.callback(|()| NyshMsg::OpenProfileView);
+        let on_default = ctx.callback(|()| NyshMsg::SetSelectedAsDefault);
+        let on_clear_default = ctx.callback(|()| NyshMsg::ClearDefaultIdentity);
         let on_delete = ctx.callback(|()| NyshMsg::OpenDeleteModal);
         let on_test = ctx.callback(|()| NyshMsg::TestSelected);
         let on_copy = ctx.callback(|()| NyshMsg::CopyPublicKey);
@@ -666,10 +871,22 @@ impl NyshApp {
         let mut registry = CommandRegistry::new()
             .with_action::<CreateIdentity>("Create SSH Identity", on_create)
             .with_action::<ImportIdentity>("Import Existing SSH Key", on_import)
+            .with_action::<InspectGitRepo>("Inspect Current Git Repository", on_repo)
+            .with_action::<CloneRepo>("Clone Repository with Identity", on_clone)
+            .with_action::<AssignRepoIdentity>("Assign Selected Identity to Git Repo", on_assign)
+            .with_action::<DiagnoseRepo>("Diagnose Git Remote & SSH Auth", on_diagnose)
+            .with_action::<ConfigureIdentityProfile>("Edit Identity Git Profile", on_profile)
+            .with_action::<SetDefaultIdentity>("Set Selected Identity as Default", on_default)
             .with_action::<InspectSshConfig>("Inspect SSH Config & Keys", on_inspect)
             .with_action::<TestIdentity>("Test SSH Authentication", on_test)
             .with_action::<DeleteIdentity>("Remove SSH Config Alias", on_delete)
             .with_action::<ListIdentities>("Refresh SSH Identities", on_refresh)
+            .with_command(
+                CommandEntry::new("identity.clear_default", "Clear Default SSH Identity")
+                    .category("SSH")
+                    .keywords(["default", "clear", "unset"])
+                    .on_execute(on_clear_default),
+            )
             .with_command(
                 CommandEntry::new("identity.copy_pubkey", "Copy Public Key to Clipboard")
                     .category("SSH")
@@ -693,18 +910,27 @@ impl NyshApp {
             NyshShortcut::CreateNew => CreateIdentity::ID,
             NyshShortcut::ImportExisting => ImportIdentity::ID,
             NyshShortcut::InspectConfig => InspectSshConfig::ID,
+            NyshShortcut::InspectRepo => InspectGitRepo::ID,
+            NyshShortcut::CloneRepo => CloneRepo::ID,
+            NyshShortcut::EditProfile => ConfigureIdentityProfile::ID,
+            NyshShortcut::SetDefault => SetDefaultIdentity::ID,
+            NyshShortcut::AssignRepo => AssignRepoIdentity::ID,
+            NyshShortcut::DiagnoseRepoAuth => DiagnoseRepo::ID,
             NyshShortcut::CopyPublicKey => "identity.copy_pubkey",
             NyshShortcut::TestAuth => TestIdentity::ID,
             NyshShortcut::DeleteSelected => DeleteIdentity::ID,
             NyshShortcut::ToggleTheme => "theme.toggle",
             NyshShortcut::SubmitForm => "form.submit",
             NyshShortcut::BackToList => "nav.back",
+            NyshShortcut::PrevAssignIdentity
+            | NyshShortcut::NextAssignIdentity
+            | NyshShortcut::RefreshRepo => "repo.nav",
             NyshShortcut::RequestQuit | NyshShortcut::ForceQuit => "app.quit",
         });
 
         let _overlay = CommandPalette::from_registry(registry)
             .title("Nysh Command Palette")
-            .placeholder("Type an SSH action or command...")
+            .placeholder("Type an SSH or Git action...")
             .open(&ctx.overlays());
     }
 
@@ -739,12 +965,77 @@ impl NyshApp {
             .close_on_escape(true)
             .backdrop(true)
             .clear_background(true)
-            .width(Constraint::Length(72))
+            .width(Constraint::Length(74))
             .height(Constraint::Length(8))
             .alignment(Alignment::CENTER);
 
         let overlay_id = ctx.overlays().open_modal(config, modal);
         self.delete_modal = Some((overlay_id, target_alias));
+    }
+
+    fn open_assign_confirmation(
+        &mut self,
+        plan: RepoAssignmentPlan,
+        ctx: &mut ComponentContext<Self>,
+    ) {
+        let on_confirm = ctx.callback(|()| NyshMsg::ConfirmAssignRepo);
+        let on_cancel = ctx.callback(|()| NyshMsg::CancelAssignRepo);
+
+        let body = if plan.url_changed {
+            format!(
+                "{}: {} -> {}",
+                plan.remote_name, plan.current_url, plan.proposed_url
+            )
+        } else {
+            format!(
+                "Remote `{}` already uses `{}` ({})",
+                plan.remote_name, plan.identity_alias, plan.proposed_url
+            )
+        };
+
+        let subtext = match (&plan.proposed_git_name, &plan.proposed_git_email) {
+            (Some(name), Some(email)) => {
+                format!("Local Git author -> {name} <{email}> • y/Enter applies • Esc cancels")
+            }
+            (Some(name), None) => {
+                format!("Local Git user.name -> {name} • y/Enter applies • Esc cancels")
+            }
+            (None, Some(email)) => {
+                format!("Local Git user.email -> {email} • y/Enter applies • Esc cancels")
+            }
+            (None, None) => String::from(
+                "Remote URL update only (no Git profile set) • y/Enter applies • Esc cancels",
+            ),
+        };
+
+        let modal = UiNode::Component(ComponentDescriptor::of::<ConfirmModal>(
+            ConfirmModalProps {
+                title: SharedStr::from(format!(
+                    "Assign Identity `{}` to Repo",
+                    plan.identity_alias
+                )),
+                body: SharedStr::from(body),
+                subtext: SharedStr::from(subtext),
+                confirm_label: "Apply Change",
+                danger: false,
+                on_confirm,
+                on_cancel,
+            },
+            NodeKey::Explicit(Key::from("assign-confirm-modal")),
+        ));
+
+        let config = ModalConfig::new()
+            .trap_focus(true)
+            .auto_focus(true)
+            .close_on_escape(true)
+            .backdrop(true)
+            .clear_background(true)
+            .width(Constraint::Length(86))
+            .height(Constraint::Length(8))
+            .alignment(Alignment::CENTER);
+
+        let overlay_id = ctx.overlays().open_modal(config, modal);
+        self.assign_modal = Some((overlay_id, plan));
     }
 
     fn open_quit_confirmation(&mut self, ctx: &mut ComponentContext<Self>) {
@@ -770,7 +1061,7 @@ impl NyshApp {
             .close_on_escape(true)
             .backdrop(true)
             .clear_background(true)
-            .width(Constraint::Length(56))
+            .width(Constraint::Length(58))
             .height(Constraint::Length(8))
             .alignment(Alignment::CENTER);
 
@@ -811,10 +1102,36 @@ impl NyshApp {
                 .into_node();
         };
 
+        let is_default = self.config.default_identity() == Some(selected.alias.as_str());
+        let title = if is_default {
+            format!("Details: {} [default]", selected.alias)
+        } else {
+            format!("Details: {}", selected.alias)
+        };
+
         let pub_preview = if selected.public_key.is_empty() {
             String::from("(no .pub key found)")
         } else {
             selected.public_key.clone()
+        };
+
+        let profile_summary = match self.config.identity_profile(&selected.alias) {
+            Some(profile) if !profile.is_empty() => format!(
+                "{} <{}>",
+                profile.git_name.as_deref().unwrap_or("(unset)"),
+                profile.git_email.as_deref().unwrap_or("unset")
+            ),
+            _ => String::from("(not configured — press [p])"),
+        };
+
+        let profile_color = if self
+            .config
+            .identity_profile(&selected.alias)
+            .is_some_and(|p| !p.is_empty())
+        {
+            theme.palette.success
+        } else {
+            theme.palette.fg_muted
         };
 
         let status_color = match &selected.auth_status {
@@ -824,7 +1141,7 @@ impl NyshApp {
         };
 
         Panel::new()
-            .title(format!("Details: {}", selected.alias))
+            .title(title)
             .padding(Padding::new(0, 1, 0, 1))
             .constraint(Constraint::Length(8))
             .child(
@@ -833,7 +1150,7 @@ impl NyshApp {
                         Constraint::Length(1),
                         Self::render_detail_row(
                             "Type:",
-                            selected.key_type.to_string(),
+                            format!("{} • {}", selected.key_type, selected.fingerprint),
                             theme.palette.fg_primary,
                             theme,
                         ),
@@ -862,9 +1179,9 @@ impl NyshApp {
                     .child_with(
                         Constraint::Length(1),
                         Self::render_detail_row(
-                            "Fingerprint:",
-                            selected.fingerprint.clone(),
-                            theme.palette.fg_muted,
+                            "Git profile:",
+                            profile_summary,
+                            profile_color,
                             theme,
                         ),
                     )
@@ -891,7 +1208,14 @@ impl NyshApp {
     }
 
     fn render_identities_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
-        let count_text = format!("{:>12}", format!("{} keys", self.identities.len()));
+        let default_alias = self.config.default_identity().map(ToOwned::to_owned);
+        let header_right = match &default_alias {
+            Some(def) => format!("default: {def} • {} keys", self.identities.len()),
+            None => format!("{} keys", self.identities.len()),
+        };
+        let right_width = (header_right.len() as u16).max(12);
+        let count_text = format!("{header_right:>width$}", width = right_width as usize);
+
         let section_header = Row::new()
             .child_with(
                 Constraint::Min(1),
@@ -902,7 +1226,7 @@ impl NyshApp {
                 ),
             )
             .child_with(
-                Constraint::Length(12),
+                Constraint::Length(right_width),
                 TextNode::new(count_text).style(Style::default().fg(theme.palette.fg_muted)),
             );
 
@@ -915,11 +1239,18 @@ impl NyshApp {
             let rows: Rc<[SshIdentity]> = self.identities.clone().into();
             let on_select = ctx.callback(NyshMsg::SelectRow);
             let on_activate = ctx.callback(|_| NyshMsg::TestSelected);
+            let default_for_col = default_alias.clone();
 
             DataTable::new(rows)
                 .column(
-                    TableColumn::new("alias", "ALIAS", Constraint::Length(22))
-                        .accessor(|item: &SshIdentity| SharedStr::from(item.alias.clone()))
+                    TableColumn::new("alias", "ALIAS", Constraint::Length(24))
+                        .accessor(move |item: &SshIdentity| {
+                            if default_for_col.as_deref() == Some(item.alias.as_str()) {
+                                SharedStr::from(format!("{} ★", item.alias))
+                            } else {
+                                SharedStr::from(item.alias.clone())
+                            }
+                        })
                         .sort_by_key(|item: &SshIdentity| item.alias.clone()),
                 )
                 .column(
@@ -932,7 +1263,7 @@ impl NyshApp {
                         .accessor(|item: &SshIdentity| SharedStr::from(item.key_type.to_string())),
                 )
                 .column(
-                    TableColumn::new("status", "STATUS", Constraint::Min(18)).accessor(
+                    TableColumn::new("status", "STATUS", Constraint::Min(16)).accessor(
                         |item: &SshIdentity| SharedStr::from(item.auth_status.to_string()),
                     ),
                 )
@@ -957,7 +1288,7 @@ impl NyshApp {
     fn render_form_field(&self, spec: FormFieldSpec<'_>, theme: &Theme) -> UiNode {
         let input = TextInput::new()
             .value(spec.value)
-            .placeholder(spec.placeholder)
+            .placeholder(spec.placeholder.to_owned())
             .password(spec.password)
             .on_change(spec.on_change)
             .on_submit(spec.on_submit)
@@ -1273,6 +1604,324 @@ impl NyshApp {
 
         col.into_node()
     }
+
+    fn render_repo_view(&self, theme: &Theme) -> UiNode {
+        if let Some(err) = &self.repo_error {
+            return Column::new()
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(" No Git repository detected in the current directory").style(
+                        Style::default()
+                            .fg(theme.palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                )
+                .child(Divider::new())
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(" Details: {err}"))
+                        .style(Style::default().fg(theme.palette.fg_muted)),
+                )
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(
+                        " Run `nysh` inside a Git repository, or press [Esc] and [k] to clone one.",
+                    )
+                    .style(Style::default().fg(theme.palette.info)),
+                )
+                .into_node();
+        }
+
+        let Some(report) = &self.repo_inspection else {
+            return TextNode::new(" Inspecting current Git repository...")
+                .style(Style::default().fg(theme.palette.fg_muted))
+                .into_node();
+        };
+
+        let candidate_label = self.selected_identity().map_or_else(
+            || String::from("(none — create/import an identity first)"),
+            |id| format!("{} -> {}", id.alias, id.host_name),
+        );
+
+        let local_author = format!(
+            "{} <{}>",
+            report.authorship.local_name.as_deref().unwrap_or("(unset)"),
+            report.authorship.local_email.as_deref().unwrap_or("unset")
+        );
+
+        let mut col = Column::new()
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " Repo: {}  [branch: {}]",
+                    report.repo_root, report.branch
+                ))
+                .style(Style::default().fg(theme.palette.info)),
+            )
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " Local Git Author: {local_author}  |  Assign target ([←/→]): {candidate_label}"
+                ))
+                .style(Style::default().fg(theme.palette.fg_primary)),
+            )
+            .child(Divider::new())
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(" Remotes ({}):", report.remotes.len())).style(
+                    Style::default()
+                        .fg(theme.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
+
+        if report.remotes.is_empty() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new("   (no remotes configured)")
+                    .style(Style::default().fg(theme.palette.fg_muted)),
+            );
+        } else {
+            for remote in report.remotes.iter().take(3) {
+                let id_status = remote
+                    .matched_identity
+                    .as_deref()
+                    .map_or_else(|| String::from("unmatched"), |alias| format!("id: {alias}"));
+                let color = if remote.matched_identity.is_some() {
+                    theme.palette.success
+                } else {
+                    theme.palette.warning
+                };
+                col = col.child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(
+                        "   • {} [{} | host: {} | {}] {}",
+                        remote.name,
+                        remote.protocol,
+                        remote.ssh_host.as_deref().unwrap_or("-"),
+                        id_status,
+                        remote.url
+                    ))
+                    .style(Style::default().fg(color)),
+                );
+            }
+        }
+
+        col = col.child(Divider::new()).child_with(
+            Constraint::Length(1),
+            TextNode::new(format!(" Diagnostics ({}):", report.diagnostics.len())).style(
+                Style::default()
+                    .fg(theme.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+
+        for diag in report.diagnostics.iter().take(5) {
+            let color = match diag.severity {
+                DiagnosticSeverity::Ok => theme.palette.success,
+                DiagnosticSeverity::Info => theme.palette.info,
+                DiagnosticSeverity::Warning => theme.palette.warning,
+                DiagnosticSeverity::Error => theme.palette.danger,
+            };
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(format!("   [{}] {}", diag.severity, diag.message))
+                    .style(Style::default().fg(color)),
+            );
+        }
+
+        col.into_node()
+    }
+
+    fn render_clone_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
+        let vals = self.clone_form.values();
+        let submit = ctx.callback(|_: String| NyshMsg::SubmitClone);
+
+        let url_field = self.render_form_field(
+            FormFieldSpec {
+                key: "clone-url",
+                label: "Repository URL:",
+                placeholder: "e.g. git@github.com:owner/repo.git or https://github.com/owner/repo.git",
+                value: &vals.url,
+                password: false,
+                error: self.clone_form.first_field_error("url"),
+                on_change: ctx.callback(NyshMsg::SetCloneUrl),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+
+        let identity_placeholder = self
+            .config
+            .default_identity()
+            .unwrap_or("e.g. github-personal");
+        let identity_field = self.render_form_field(
+            FormFieldSpec {
+                key: "clone-identity",
+                label: "SSH Identity Alias (blank = default_identity):",
+                placeholder: identity_placeholder,
+                value: vals.identity.as_deref().unwrap_or(""),
+                password: false,
+                error: self.clone_form.first_field_error("identity"),
+                on_change: ctx.callback(NyshMsg::SetCloneIdentity),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+
+        let dest_field = self.render_form_field(
+            FormFieldSpec {
+                key: "clone-destination",
+                label: "Destination Directory (optional):",
+                placeholder: "(blank = infer repository folder name)",
+                value: vals.destination.as_deref().unwrap_or(""),
+                password: false,
+                error: self.clone_form.first_field_error("destination"),
+                on_change: ctx.callback(NyshMsg::SetCloneDestination),
+                on_submit: submit,
+            },
+            theme,
+        );
+
+        let effective_alias = vals
+            .identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.config.default_identity());
+
+        let preview_line = match (vals.url.trim(), effective_alias) {
+            ("", _) => String::from(" Preview: enter a Git URL to see the rewritten SSH remote"),
+            (url, Some(alias)) => {
+                let ssh_user = self
+                    .identities
+                    .iter()
+                    .find(|id| id.alias == alias)
+                    .map_or("git", |id| id.user.as_str());
+                match rewrite_remote_url(url, alias, ssh_user) {
+                    Ok(rewritten) => {
+                        let author = self
+                            .config
+                            .identity_profile(alias)
+                            .filter(|p| !p.is_empty())
+                            .map(|p| {
+                                format!(
+                                    " | Author: {} <{}>",
+                                    p.git_name.as_deref().unwrap_or("unset"),
+                                    p.git_email.as_deref().unwrap_or("unset")
+                                )
+                            })
+                            .unwrap_or_default();
+                        format!(" Preview: {rewritten}{author}")
+                    }
+                    Err(_) => String::from(" Preview: enter a valid SSH or HTTPS Git URL"),
+                }
+            }
+            (_, None) => {
+                String::from(" Preview: specify an identity alias or set a default identity ([s])")
+            }
+        };
+
+        let field_height = |field: &str| {
+            if self.clone_form.first_field_error(field).is_some() {
+                Constraint::Length(3)
+            } else {
+                Constraint::Length(2)
+            }
+        };
+
+        let mut col = Column::new()
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(
+                    "Identity-Aware Git Clone (rewrites SSH host & sets local Git authorship)",
+                )
+                .style(Style::default().fg(theme.palette.info)),
+            )
+            .child(Divider::new())
+            .child_with(field_height("url"), url_field)
+            .child_with(field_height("identity"), identity_field)
+            .child_with(field_height("destination"), dest_field)
+            .child(Divider::new())
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(preview_line).style(Style::default().fg(theme.palette.success)),
+            );
+
+        if let Some(form_err) = self.clone_form.form_error() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(" Error: {form_err}"))
+                    .style(Style::default().fg(theme.palette.danger)),
+            );
+        }
+
+        col.into_node()
+    }
+
+    fn render_profile_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
+        let vals = self.profile_form.values();
+        let submit = ctx.callback(|_: String| NyshMsg::SubmitProfile);
+
+        let name_field = self.render_form_field(
+            FormFieldSpec {
+                key: "profile-git-name",
+                label: "Git user.name:",
+                placeholder: "e.g. Nyverune Work",
+                value: vals.git_name.as_deref().unwrap_or(""),
+                password: false,
+                error: self.profile_form.first_field_error("git_name"),
+                on_change: ctx.callback(NyshMsg::SetProfileGitName),
+                on_submit: submit.clone(),
+            },
+            theme,
+        );
+
+        let email_field = self.render_form_field(
+            FormFieldSpec {
+                key: "profile-git-email",
+                label: "Git user.email:",
+                placeholder: "e.g. dev@company.com",
+                value: vals.git_email.as_deref().unwrap_or(""),
+                password: false,
+                error: self.profile_form.first_field_error("git_email"),
+                on_change: ctx.callback(NyshMsg::SetProfileGitEmail),
+                on_submit: submit,
+            },
+            theme,
+        );
+
+        let field_height = |field: &str| {
+            if self.profile_form.first_field_error(field).is_some() {
+                Constraint::Length(3)
+            } else {
+                Constraint::Length(2)
+            }
+        };
+
+        let mut col = Column::new()
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    "Configure Git authorship profile for `{}` (persisted to config.toml)",
+                    vals.alias
+                ))
+                .style(Style::default().fg(theme.palette.info)),
+            )
+            .child(Divider::new())
+            .child_with(field_height("git_name"), name_field)
+            .child_with(field_height("git_email"), email_field);
+
+        if let Some(form_err) = self.profile_form.form_error() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(" Error: {form_err}"))
+                    .style(Style::default().fg(theme.palette.danger)),
+            );
+        }
+
+        col.into_node()
+    }
 }
 
 impl Component for NyshApp {
@@ -1295,6 +1944,14 @@ impl Component for NyshApp {
             .with_trigger(ValidationTrigger::OnSubmit)
             .with_fields(&["alias", "key_path", "host_name", "user"]);
 
+        let clone_form = FormState::new(CloneRepoInput::default())
+            .with_trigger(ValidationTrigger::OnSubmit)
+            .with_fields(&["url", "identity", "destination"]);
+
+        let profile_form = FormState::new(ConfigureIdentityProfileInput::default())
+            .with_trigger(ValidationTrigger::OnSubmit)
+            .with_fields(&["alias", "git_name", "git_email"]);
+
         props.status.route.set(NyshRoute::Identities);
         props.status.theme_mode.set(props.initial_theme);
         props.status.should_quit.set(false);
@@ -1306,10 +1963,15 @@ impl Component for NyshApp {
             selected_index: 0,
             form,
             import_form,
+            clone_form,
+            profile_form,
             inspection: None,
+            repo_inspection: None,
+            repo_error: None,
             theme_mode: props.initial_theme,
             status_message: SharedStr::Static("Ready"),
             delete_modal: None,
+            assign_modal: None,
             quit_modal: None,
             keymap: build_keymap(),
             status: props.status.clone(),
@@ -1318,6 +1980,7 @@ impl Component for NyshApp {
 
     fn on_mount(&mut self, ctx: &mut ComponentContext<Self>) {
         ctx.set_theme(self.theme_mode.to_theme(&self.config));
+        self.sync_config_from_store(ctx);
         drop(
             ctx.dispatch::<ListIdentities>(ListIdentitiesInput { host: None }, NyshMsg::ListLoaded),
         );
@@ -1336,6 +1999,7 @@ impl Component for NyshApp {
             NyshMsg::ListLoaded(Ok(list)) => {
                 self.identities = list.identities;
                 self.clamp_selection();
+                self.sync_config_from_store(ctx);
                 ShouldRender::Yes
             }
             NyshMsg::ListLoaded(Err(err)) => {
@@ -1402,6 +2066,46 @@ impl Component for NyshApp {
                 self.status_message = SharedStr::from(format!("Auth check failed: {err}"));
                 ShouldRender::Yes
             }
+            NyshMsg::SetSelectedAsDefault => {
+                let Some(selected) = self.selected_identity() else {
+                    self.status_message = SharedStr::Static("No SSH identity selected");
+                    return ShouldRender::Yes;
+                };
+                let alias = selected.alias.clone();
+                drop(ctx.dispatch::<SetDefaultIdentity>(
+                    SetDefaultIdentityInput {
+                        alias: Some(alias.clone()),
+                        clear: false,
+                    },
+                    NyshMsg::DefaultIdentityFinished,
+                ));
+                self.status_message =
+                    SharedStr::from(format!("Setting `{alias}` as default SSH identity..."));
+                ShouldRender::Yes
+            }
+            NyshMsg::ClearDefaultIdentity => {
+                drop(ctx.dispatch::<SetDefaultIdentity>(
+                    SetDefaultIdentityInput {
+                        alias: None,
+                        clear: true,
+                    },
+                    NyshMsg::DefaultIdentityFinished,
+                ));
+                self.status_message = SharedStr::Static("Clearing default SSH identity...");
+                ShouldRender::Yes
+            }
+            NyshMsg::DefaultIdentityFinished(Ok(info)) => {
+                self.sync_config_from_store(ctx);
+                self.status_message = match info.default_identity {
+                    Some(alias) => SharedStr::from(format!("Default identity set to `{alias}`")),
+                    None => SharedStr::Static("Cleared default SSH identity"),
+                };
+                ShouldRender::Yes
+            }
+            NyshMsg::DefaultIdentityFinished(Err(err)) => {
+                self.status_message = SharedStr::from(format!("Default update failed: {err}"));
+                ShouldRender::Yes
+            }
             NyshMsg::OpenCreateView => {
                 self.form.reset();
                 let _ = self.router.push(NyshRoute::Create);
@@ -1437,6 +2141,309 @@ impl Component for NyshApp {
             }
             NyshMsg::InspectLoaded(Err(err)) => {
                 self.status_message = SharedStr::from(format!("Inspect failed: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::OpenRepoView => {
+                let _ = self.router.push(NyshRoute::Repo);
+                self.status.route.set(*self.router.current());
+                self.repo_error = None;
+                drop(ctx.dispatch::<InspectGitRepo>(
+                    InspectGitRepoInput {
+                        path: None,
+                        test_auth: false,
+                    },
+                    NyshMsg::RepoLoaded,
+                ));
+                self.status_message = SharedStr::Static("Inspecting Git repository...");
+                ShouldRender::Yes
+            }
+            NyshMsg::RefreshRepo => {
+                self.repo_error = None;
+                drop(ctx.dispatch::<InspectGitRepo>(
+                    InspectGitRepoInput {
+                        path: None,
+                        test_auth: false,
+                    },
+                    NyshMsg::RepoLoaded,
+                ));
+                self.status_message = SharedStr::Static("Refreshing Git repository...");
+                ShouldRender::Yes
+            }
+            NyshMsg::DiagnoseRepoWithAuth => {
+                if *self.router.current() != NyshRoute::Repo {
+                    let _ = self.router.push(NyshRoute::Repo);
+                    self.status.route.set(*self.router.current());
+                }
+                self.repo_error = None;
+                drop(ctx.dispatch::<DiagnoseRepo>(
+                    DiagnoseRepoInput {
+                        path: None,
+                        test_auth: true,
+                    },
+                    NyshMsg::RepoLoaded,
+                ));
+                self.status_message = SharedStr::Static("Running Git & SSH auth diagnostics...");
+                ShouldRender::Yes
+            }
+            NyshMsg::RepoLoaded(Ok(report)) => {
+                let msg = format!(
+                    "Repo `{}`: {} remotes, {} diagnostics",
+                    report.branch,
+                    report.remotes.len(),
+                    report.diagnostics.len()
+                );
+                self.repo_error = None;
+                self.repo_inspection = Some(report);
+                self.status_message = SharedStr::from(msg);
+                ShouldRender::Yes
+            }
+            NyshMsg::RepoLoaded(Err(err)) => {
+                self.repo_inspection = None;
+                self.repo_error = Some(err.to_string());
+                self.status_message = SharedStr::from(format!("Git repo check: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::PrevAssignIdentity => {
+                if !self.identities.is_empty() {
+                    self.selected_index = if self.selected_index == 0 {
+                        self.identities.len() - 1
+                    } else {
+                        self.selected_index - 1
+                    };
+                    if let Some(id) = self.selected_identity() {
+                        self.status_message =
+                            SharedStr::from(format!("Assign candidate: {}", id.alias));
+                    }
+                }
+                ShouldRender::Yes
+            }
+            NyshMsg::NextAssignIdentity => {
+                if !self.identities.is_empty() {
+                    self.selected_index = (self.selected_index + 1) % self.identities.len();
+                    if let Some(id) = self.selected_identity() {
+                        self.status_message =
+                            SharedStr::from(format!("Assign candidate: {}", id.alias));
+                    }
+                }
+                ShouldRender::Yes
+            }
+            NyshMsg::RequestAssignRepo => {
+                let Some(selected) = self.selected_identity() else {
+                    self.status_message = SharedStr::Static("No SSH identity available to assign");
+                    return ShouldRender::Yes;
+                };
+                let remote = self
+                    .repo_inspection
+                    .as_ref()
+                    .and_then(|r| r.primary_remote.clone())
+                    .unwrap_or_else(|| String::from("origin"));
+                let alias = selected.alias.clone();
+                drop(ctx.dispatch::<AssignRepoIdentity>(
+                    AssignRepoIdentityInput {
+                        alias: alias.clone(),
+                        remote,
+                        path: None,
+                        no_authorship: false,
+                        yes: false,
+                    },
+                    NyshMsg::AssignPreviewLoaded,
+                ));
+                self.status_message =
+                    SharedStr::from(format!("Computing remote preview for `{alias}`..."));
+                ShouldRender::Yes
+            }
+            NyshMsg::AssignPreviewLoaded(Ok(plan)) => {
+                self.open_assign_confirmation(plan, ctx);
+                ShouldRender::Yes
+            }
+            NyshMsg::AssignPreviewLoaded(Err(err)) => {
+                self.status_message = SharedStr::from(format!("Cannot assign identity: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::ConfirmAssignRepo => {
+                if let Some((overlay_id, plan)) = self.assign_modal.take() {
+                    ctx.overlays().close(overlay_id);
+                    let alias = plan.identity_alias.clone();
+                    drop(ctx.dispatch::<AssignRepoIdentity>(
+                        AssignRepoIdentityInput {
+                            alias: plan.identity_alias,
+                            remote: plan.remote_name,
+                            path: Some(plan.repo_root),
+                            no_authorship: false,
+                            yes: true,
+                        },
+                        NyshMsg::AssignApplied,
+                    ));
+                    self.status_message =
+                        SharedStr::from(format!("Applying identity `{alias}` to Git remote..."));
+                }
+                ShouldRender::Yes
+            }
+            NyshMsg::CancelAssignRepo => {
+                if let Some((overlay_id, _)) = self.assign_modal.take() {
+                    ctx.overlays().close(overlay_id);
+                }
+                self.status_message = SharedStr::Static("Remote update cancelled");
+                ShouldRender::Yes
+            }
+            NyshMsg::AssignApplied(Ok(plan)) => {
+                self.status_message = SharedStr::from(format!(
+                    "Assigned `{}` -> {}",
+                    plan.identity_alias, plan.proposed_url
+                ));
+                drop(ctx.dispatch::<InspectGitRepo>(
+                    InspectGitRepoInput {
+                        path: Some(plan.repo_root),
+                        test_auth: false,
+                    },
+                    NyshMsg::RepoLoaded,
+                ));
+                ShouldRender::Yes
+            }
+            NyshMsg::AssignApplied(Err(err)) => {
+                self.status_message = SharedStr::from(format!("Assign failed: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::OpenCloneView => {
+                let initial = CloneRepoInput {
+                    identity: self
+                        .config
+                        .default_identity()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| self.selected_identity().map(|id| id.alias.clone())),
+                    ..Default::default()
+                };
+                self.clone_form = FormState::new(initial)
+                    .with_trigger(ValidationTrigger::OnSubmit)
+                    .with_fields(&["url", "identity", "destination"]);
+                let _ = self.router.push(NyshRoute::Clone);
+                self.status.route.set(*self.router.current());
+                self.status_message = SharedStr::Static("Cloning repository with SSH identity");
+                ShouldRender::Yes
+            }
+            NyshMsg::SetCloneUrl(val) => {
+                self.clone_form
+                    .set_field("url", |v| &v.url, |v| &mut v.url, val);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetCloneIdentity(val) => {
+                let opt = if val.is_empty() { None } else { Some(val) };
+                self.clone_form
+                    .set_field("identity", |v| &v.identity, |v| &mut v.identity, opt);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetCloneDestination(val) => {
+                let opt = if val.is_empty() { None } else { Some(val) };
+                self.clone_form.set_field(
+                    "destination",
+                    |v| &v.destination,
+                    |v| &mut v.destination,
+                    opt,
+                );
+                ShouldRender::Yes
+            }
+            NyshMsg::SubmitClone => match self.clone_form.submit() {
+                Ok(valid) => {
+                    let input = valid.clone();
+                    drop(ctx.dispatch::<CloneRepo>(input, NyshMsg::CloneFinished));
+                    self.status_message = SharedStr::Static("Cloning Git repository...");
+                    ShouldRender::Yes
+                }
+                Err(_) => {
+                    self.status_message =
+                        SharedStr::Static("Fix validation errors before cloning repository");
+                    ShouldRender::Yes
+                }
+            },
+            NyshMsg::CloneFinished(Ok(result)) => {
+                self.clone_form.reset();
+                let _ = self.router.replace(NyshRoute::Identities);
+                self.status.route.set(*self.router.current());
+                self.status_message = SharedStr::from(format!(
+                    "Cloned `{}` using `{}`",
+                    result.destination, result.identity_alias
+                ));
+                ShouldRender::Yes
+            }
+            NyshMsg::CloneFinished(Err(err)) => {
+                if !self.clone_form.apply_app_error(&err) {
+                    self.clone_form
+                        .set_form_error(Some(SharedStr::from(err.to_string())));
+                }
+                self.status_message = SharedStr::from(format!("Clone failed: {err}"));
+                ShouldRender::Yes
+            }
+            NyshMsg::OpenProfileView => {
+                let Some(selected) = self.selected_identity() else {
+                    self.status_message = SharedStr::Static("No SSH identity selected");
+                    return ShouldRender::Yes;
+                };
+                let alias = selected.alias.clone();
+                let existing = self
+                    .config
+                    .identity_profile(&alias)
+                    .cloned()
+                    .unwrap_or_default();
+                let initial = ConfigureIdentityProfileInput {
+                    alias: alias.clone(),
+                    git_name: existing.git_name.or_else(|| Some(String::new())),
+                    git_email: existing.git_email.or_else(|| Some(String::new())),
+                    clear: false,
+                };
+                self.profile_form = FormState::new(initial)
+                    .with_trigger(ValidationTrigger::OnSubmit)
+                    .with_fields(&["alias", "git_name", "git_email"]);
+                let _ = self.router.push(NyshRoute::Profile);
+                self.status.route.set(*self.router.current());
+                self.status_message =
+                    SharedStr::from(format!("Editing Git authorship profile for `{alias}`"));
+                ShouldRender::Yes
+            }
+            NyshMsg::SetProfileGitName(val) => {
+                self.profile_form.set_field(
+                    "git_name",
+                    |v| &v.git_name,
+                    |v| &mut v.git_name,
+                    Some(val),
+                );
+                ShouldRender::Yes
+            }
+            NyshMsg::SetProfileGitEmail(val) => {
+                self.profile_form.set_field(
+                    "git_email",
+                    |v| &v.git_email,
+                    |v| &mut v.git_email,
+                    Some(val),
+                );
+                ShouldRender::Yes
+            }
+            NyshMsg::SubmitProfile => match self.profile_form.submit() {
+                Ok(valid) => {
+                    let input = valid.clone();
+                    drop(ctx.dispatch::<ConfigureIdentityProfile>(input, NyshMsg::ProfileFinished));
+                    self.status_message = SharedStr::Static("Saving Git authorship profile...");
+                    ShouldRender::Yes
+                }
+                Err(_) => {
+                    self.status_message =
+                        SharedStr::Static("Fix validation errors before saving profile");
+                    ShouldRender::Yes
+                }
+            },
+            NyshMsg::ProfileFinished(Ok(info)) => {
+                self.sync_config_from_store(ctx);
+                let _ = self.router.replace(NyshRoute::Identities);
+                self.status.route.set(*self.router.current());
+                self.status_message =
+                    SharedStr::from(format!("Saved Git profile for `{}`", info.alias));
+                ShouldRender::Yes
+            }
+            NyshMsg::ProfileFinished(Err(err)) => {
+                if !self.profile_form.apply_app_error(&err) {
+                    self.profile_form
+                        .set_form_error(Some(SharedStr::from(err.to_string())));
+                }
+                self.status_message = SharedStr::from(format!("Save profile failed: {err}"));
                 ShouldRender::Yes
             }
             NyshMsg::BackToList => {
@@ -1570,7 +2577,9 @@ impl Component for NyshApp {
             NyshMsg::SubmitActiveForm => match *self.router.current() {
                 NyshRoute::Create => self.update(NyshMsg::SubmitCreate, ctx),
                 NyshRoute::Import => self.update(NyshMsg::SubmitImport, ctx),
-                NyshRoute::Identities | NyshRoute::Inspect => ShouldRender::No,
+                NyshRoute::Clone => self.update(NyshMsg::SubmitClone, ctx),
+                NyshRoute::Profile => self.update(NyshMsg::SubmitProfile, ctx),
+                NyshRoute::Identities | NyshRoute::Inspect | NyshRoute::Repo => ShouldRender::No,
             },
             NyshMsg::OpenDeleteModal => {
                 self.open_delete_confirmation(ctx);
@@ -1597,6 +2606,7 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::DeleteFinished(Ok(removed)) => {
+                self.sync_config_from_store(ctx);
                 self.status_message = SharedStr::from(format!(
                     "Removed `{}` (key preserved on disk)",
                     removed.alias
@@ -1652,6 +2662,9 @@ impl Component for NyshApp {
             NyshRoute::Create => self.render_create_view(ctx, &theme),
             NyshRoute::Import => self.render_import_view(ctx, &theme),
             NyshRoute::Inspect => self.render_inspect_view(&theme),
+            NyshRoute::Repo => self.render_repo_view(&theme),
+            NyshRoute::Clone => self.render_clone_view(ctx, &theme),
+            NyshRoute::Profile => self.render_profile_view(ctx, &theme),
         };
 
         let frame_title: SharedStr = match active_route {
@@ -1663,14 +2676,14 @@ impl Component for NyshApp {
             NyshRoute::Identities => vec![
                 KeyHint::new("[n]", "New"),
                 KeyHint::new("[i]", "Import"),
+                KeyHint::new("[g]", "Repo"),
+                KeyHint::new("[k]", "Clone"),
+                KeyHint::new("[p]", "Profile"),
                 KeyHint::new("[c]", "Copy"),
-                KeyHint::new("[t]", "Test"),
-                KeyHint::new("[d]", "Remove"),
-                KeyHint::new("[v]", "Inspect"),
-                KeyHint::new("[↑/↓]", "Nav"),
+                KeyHint::new("[d]", "Del"),
                 KeyHint::new("[q]", "Quit"),
             ],
-            NyshRoute::Create | NyshRoute::Import => vec![
+            NyshRoute::Create | NyshRoute::Import | NyshRoute::Clone | NyshRoute::Profile => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
                 KeyHint::new("[Ctrl+S]", "Submit"),
                 KeyHint::new("[Esc]", "Cancel"),
@@ -1680,6 +2693,13 @@ impl Component for NyshApp {
                 KeyHint::new("[Esc/q]", "Back"),
                 KeyHint::new("[Ctrl+P]", "Palette"),
                 KeyHint::new("[Ctrl+T]", "Theme"),
+            ],
+            NyshRoute::Repo => vec![
+                KeyHint::new("[a]", "Assign"),
+                KeyHint::new("[←/→]", "Identity"),
+                KeyHint::new("[t]", "Test Auth"),
+                KeyHint::new("[r]", "Refresh"),
+                KeyHint::new("[Esc/q]", "Back"),
             ],
         };
 
@@ -1880,9 +2900,18 @@ impl NyshTuiDriver {
                     NyshShortcut::CreateNew => NyshMsg::OpenCreateView,
                     NyshShortcut::ImportExisting => NyshMsg::OpenImportView,
                     NyshShortcut::InspectConfig => NyshMsg::OpenInspectView,
+                    NyshShortcut::InspectRepo => NyshMsg::OpenRepoView,
+                    NyshShortcut::CloneRepo => NyshMsg::OpenCloneView,
+                    NyshShortcut::EditProfile => NyshMsg::OpenProfileView,
+                    NyshShortcut::SetDefault => NyshMsg::SetSelectedAsDefault,
                     NyshShortcut::CopyPublicKey => NyshMsg::CopyPublicKey,
                     NyshShortcut::TestAuth => NyshMsg::TestSelected,
                     NyshShortcut::DeleteSelected => NyshMsg::OpenDeleteModal,
+                    NyshShortcut::AssignRepo => NyshMsg::RequestAssignRepo,
+                    NyshShortcut::PrevAssignIdentity => NyshMsg::PrevAssignIdentity,
+                    NyshShortcut::NextAssignIdentity => NyshMsg::NextAssignIdentity,
+                    NyshShortcut::DiagnoseRepoAuth => NyshMsg::DiagnoseRepoWithAuth,
+                    NyshShortcut::RefreshRepo => NyshMsg::RefreshRepo,
                     NyshShortcut::ToggleTheme => NyshMsg::ToggleTheme,
                     NyshShortcut::SubmitForm => NyshMsg::SubmitActiveForm,
                     NyshShortcut::BackToList => NyshMsg::BackToList,
@@ -1893,7 +2922,10 @@ impl NyshTuiDriver {
                 return;
             }
 
-            if matches!(active_route, NyshRoute::Create | NyshRoute::Import) {
+            if matches!(
+                active_route,
+                NyshRoute::Create | NyshRoute::Import | NyshRoute::Clone | NyshRoute::Profile
+            ) {
                 match key_ev.code {
                     KeyCode::Down => {
                         let _ = self.runtime.focus_next();
