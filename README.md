@@ -50,12 +50,13 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 
 ### v0.2 — Git Repository Integration (Next)
 
-- Detect the current Git repository.
-- Display its remote URL and SSH host alias.
-- Associate a repository with a selected identity.
-- Update a remote URL after showing the proposed change and requesting confirmation.
-- Clone repositories using a selected identity.
-- Diagnose common Git remote and SSH authentication issues.
+- [ ] Detect the current Git repository.
+- [ ] Display its remote URL and SSH host alias.
+- [ ] Associate a repository with a selected identity.
+- [ ] Update a remote URL after showing the proposed change and requesting confirmation.
+- [ ] Clone repositories using a selected identity (or the configured default identity) and automatically configure local Git authorship (`user.name` and `user.email`) for the cloned repo.
+- [ ] Store a default SSH identity and per-identity Git authorship metadata (`git_name`, `git_email`) in `config.toml`.
+- [ ] Diagnose common Git remote and SSH authentication issues.
 
 ### v0.3 — CLI, Configuration & Polish
 
@@ -124,7 +125,9 @@ git clone git@github-work:company/repository.git
 
 For an existing repository, Nysh can help update its remote to use the intended alias. Before making the change, it should display the resulting URL and request confirmation.
 
-SSH authentication and Git commit authorship are separate concerns. The SSH identity determines authentication, while the name and email recorded in commits are configured independently through Git.
+> **Planned (`v0.2`) — Identity-Aware Cloning:** `nysh clone <repo-url> [--identity <alias>]` will rewrite the SSH host to the selected identity (falling back to `default_identity` in `config.toml` when `--identity` is omitted), clone the repository, and automatically configure local `git config user.name` and `git config user.email` from that identity's profile.
+
+SSH authentication and Git commit authorship are separate concerns. The SSH identity determines authentication, while the name and email recorded in commits are configured per repository in Git (which Nysh `v0.2` automates during `clone`).
 
 ## Interface Direction
 
@@ -171,6 +174,15 @@ theme = "nyverune"
 [ssh]
 key_type = "ed25519"
 default_directory = "~/.ssh"
+default_identity = "github-personal"
+
+[identities.github-personal]
+git_name = "Nyverune"
+git_email = "personal@nyverune.dev"
+
+[identities.github-work]
+git_name = "Nyverune Work"
+git_email = "dev@company.com"
 ```
 
 The configuration schema may evolve during development. Nysh should work with sensible defaults when no configuration file exists.
