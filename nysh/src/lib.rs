@@ -4,6 +4,7 @@ pub mod actions;
 pub mod config;
 pub mod domain;
 pub mod git;
+pub mod prompt;
 pub mod tui;
 
 use crate::actions::{
@@ -14,6 +15,7 @@ use crate::actions::{
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::SshService;
 use crate::git::GitService;
+use crate::prompt::CliPromptPolicy;
 use nyrui::prelude::*;
 
 /// Assembles the dual-interface Nysh [`Application`] backed by `config` and `service`,
@@ -31,11 +33,24 @@ pub fn build_application_with_git(
     service: SshService,
     git: GitService,
 ) -> Application {
+    build_application_with_policy(config, service, git, CliPromptPolicy::default())
+}
+
+/// Assembles the dual-interface Nysh [`Application`] with explicit [`GitService`] and
+/// [`CliPromptPolicy`] controls.
+#[must_use]
+pub fn build_application_with_policy(
+    config: AppConfig,
+    service: SshService,
+    git: GitService,
+    prompt_policy: CliPromptPolicy,
+) -> Application {
     let config_store = ConfigStore::new(config.clone());
     let ctx = AppContext::new()
         .with_service(service)
         .with_service(config_store)
-        .with_service(git);
+        .with_service(git)
+        .with_service(prompt_policy);
 
     Application::new("nysh", ctx)
         .version(env!("CARGO_PKG_VERSION"))

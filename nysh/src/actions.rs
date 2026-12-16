@@ -13,10 +13,19 @@ use crate::domain::{
 };
 use crate::git::{
     CloneRepoResult, GitRepoInspection, GitService, RemoteProtocol, RepoAssignmentPlan,
-    parse_remote_url,
+    detect_identity_from_url, parse_remote_url,
+};
+use crate::prompt::{
+    CliPromptPolicy, interactive_confirm_assign, interactive_missing_authorship,
+    interactive_select_identity,
 };
 use nyrui::prelude::*;
 use std::path::Path;
+
+fn can_prompt_cli(ctx: &AppContext) -> bool {
+    ctx.service::<CliPromptPolicy>()
+        .is_some_and(CliPromptPolicy::is_interactive)
+}
 
 /// Validates `alias` syntax shared by `create_identity` and `import_identity`.
 fn validate_alias_field(alias: &str, errors: &mut ValidationErrors) {
@@ -179,6 +188,7 @@ pub fn validate_clone_repo(input: &CloneRepoInput) -> Result<(), ValidationError
             errors.add("identity", "Identity alias cannot contain whitespace");
         }
     }
+    validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
     errors.into_result()
 }
 
@@ -278,7 +288,10 @@ pub async fn create_identity(
         algorithm: parsed_algo,
         passphrase,
     })?;
-    persist_identity_metadata(ctx, &trimmed_alias, git_name, git_email, default)?;
+    let effective_git_email = git_email
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| Some(email.trim().to_string()));
+    persist_identity_metadata(ctx, &trimmed_alias, git_name, effective_git_email, default)?;
     Ok(created)
 }
 
@@ -419,6 +432,19 @@ pub async fn set_default_identity(
     }
 
     let snapshot = store.snapshot()?;
+    if snapshot.default_identity().is_none() && can_prompt_cli(ctx) {
+        let identities = ssh.list(None)?;
+        if !identities.is_empty() {
+            let (selected, _) = interactive_select_identity(&identities, false)?;
+            let updated = store.update_and_save(|cfg| {
+                cfg.set_default_identity(Some(selected));
+            })?;
+            return Ok(DefaultIdentityInfo {
+                default_identity: updated.default_identity().map(ToOwned::to_owned),
+                config_path: updated.config_path.display().to_string(),
+            });
+        }
+    }
     Ok(DefaultIdentityInfo {
         default_identity: snapshot.default_identity().map(ToOwned::to_owned),
         config_path: snapshot.config_path.display().to_string(),
@@ -549,29 +575,66 @@ pub async fn assign_repo_identity(
 ) -> Result<RepoAssignmentPlan, AppError> {
     let git = ctx.require_service::<GitService>()?;
     let ssh = ctx.require_service::<SshService>()?;
-    let config = load_config_snapshot(ctx)?;
+    let mut config = load_config_snapshot(ctx)?;
     let path_ref = path.as_deref().map(Path::new);
     let apply_authorship = !no_authorship;
+    let target_alias = alias.trim();
+
+    if apply_authorship && can_prompt_cli(ctx) {
+        let identities = ssh.list(None)?;
+        if let Some(selected) = identities.iter().find(|id| id.alias == target_alias) {
+            let existing = config.identity_profile(target_alias);
+            let existing_name = existing.and_then(|p| p.git_name.as_deref());
+            let existing_email = existing.and_then(|p| p.git_email.as_deref());
+            if existing_name.is_none() || existing_email.is_none() {
+                let (name, email) = interactive_missing_authorship(
+                    target_alias,
+                    existing_name,
+                    existing_email,
+                    &selected.suggested_git_name(),
+                    selected.public_key_email().as_deref(),
+                )?;
+                if let Some(store) = ctx.service::<ConfigStore>() {
+                    config = store.update_and_save(|cfg| {
+                        cfg.upsert_identity_profile(target_alias, name, email);
+                    })?;
+                }
+            }
+        }
+    }
 
     if yes {
-        git.apply_assign(
+        return git.apply_assign(
             path_ref,
             remote.trim(),
-            alias.trim(),
+            target_alias,
             apply_authorship,
             ssh,
             &config,
-        )
-    } else {
-        git.plan_assign(
-            path_ref,
-            remote.trim(),
-            alias.trim(),
-            apply_authorship,
-            ssh,
-            &config,
-        )
+        );
     }
+
+    let plan = git.plan_assign(
+        path_ref,
+        remote.trim(),
+        target_alias,
+        apply_authorship,
+        ssh,
+        &config,
+    )?;
+
+    if can_prompt_cli(ctx) && interactive_confirm_assign(&plan)? {
+        return git.apply_assign(
+            path_ref,
+            remote.trim(),
+            target_alias,
+            apply_authorship,
+            ssh,
+            &config,
+        );
+    }
+
+    Ok(plan)
 }
 
 /// Clone a Git repository using a selected SSH identity (or `default_identity`) and configure local authorship.
@@ -580,26 +643,129 @@ pub async fn assign_repo_identity(
     cli = "clone",
     validate = validate_clone_repo
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn clone_repo(
     ctx: &AppContext,
     /// Git repository URL (SSH or HTTPS)
     url: String,
-    /// SSH host alias to use (falls back to `ssh.default_identity` in `config.toml`)
+    /// Optional target directory path (positional, like `git clone <url> <dir>`)
+    #[arg(value_name = "DIR")]
+    target_dir: Option<String>,
+    /// SSH host alias to use (falls back to URL alias or `ssh.default_identity` in `config.toml`)
     #[arg(long, short = 'i')]
     identity: Option<String>,
-    /// Optional target directory path
+    /// Optional target directory path (alternative flag to positional DIR)
     #[arg(long, short = 'd')]
     destination: Option<String>,
+    /// Optional local Git `user.name` override for the cloned repository
+    #[arg(long)]
+    git_name: Option<String>,
+    /// Optional local Git `user.email` override for the cloned repository
+    #[arg(long)]
+    git_email: Option<String>,
 ) -> Result<CloneRepoResult, AppError> {
     let git = ctx.require_service::<GitService>()?;
     let ssh = ctx.require_service::<SshService>()?;
-    let config = load_config_snapshot(ctx)?;
-    let dest_ref = destination
+    let mut config = load_config_snapshot(ctx)?;
+    let identities = ssh.list(None)?;
+
+    let trimmed_url = url.trim();
+    let explicit_identity = identity
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(Path::new);
-    git.clone_repo(url.trim(), identity.as_deref(), dest_ref, ssh, &config)
+        .map(ToOwned::to_owned);
+
+    let (identity_arg, resolved_alias) = if let Some(explicit) = explicit_identity {
+        (Some(explicit.clone()), Some(explicit))
+    } else if let Some(from_url) = detect_identity_from_url(trimmed_url, &identities) {
+        (Some(from_url.clone()), Some(from_url))
+    } else if let Some(default_id) = config.default_identity() {
+        (None, Some(default_id.to_string()))
+    } else if can_prompt_cli(ctx) {
+        let (chosen, save_default) = interactive_select_identity(&identities, true)?;
+        if save_default && let Some(store) = ctx.service::<ConfigStore>() {
+            config = store.update_and_save(|cfg| {
+                cfg.set_default_identity(Some(chosen.clone()));
+            })?;
+            (None, Some(chosen))
+        } else {
+            (Some(chosen.clone()), Some(chosen))
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut effective_name = git_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut effective_email = git_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(alias) = resolved_alias.as_deref()
+        && let Some(selected) = identities.iter().find(|id| id.alias == alias)
+    {
+        let stored = config.identity_profile(alias);
+        let stored_name = stored.and_then(|p| p.git_name.as_deref());
+        let stored_email = stored.and_then(|p| p.git_email.as_deref());
+
+        if can_prompt_cli(ctx)
+            && ((effective_name.is_none() && stored_name.is_none())
+                || (effective_email.is_none() && stored_email.is_none()))
+        {
+            let (prompted_name, prompted_email) = interactive_missing_authorship(
+                alias,
+                effective_name.as_deref().or(stored_name),
+                effective_email.as_deref().or(stored_email),
+                &selected.suggested_git_name(),
+                selected.public_key_email().as_deref(),
+            )?;
+            effective_name = prompted_name;
+            effective_email = prompted_email;
+            if let Some(store) = ctx.service::<ConfigStore>() {
+                config = store.update_and_save(|cfg| {
+                    cfg.upsert_identity_profile(
+                        alias,
+                        effective_name.clone(),
+                        effective_email.clone(),
+                    );
+                })?;
+            }
+        } else if (effective_name.is_some() || effective_email.is_some())
+            && let Some(store) = ctx.service::<ConfigStore>()
+        {
+            config = store.update_and_save(|cfg| {
+                cfg.upsert_identity_profile(alias, effective_name.clone(), effective_email.clone());
+            })?;
+        }
+    }
+
+    let chosen_dest = destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            target_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let dest_ref = chosen_dest.map(Path::new);
+
+    git.clone_repo(
+        trimmed_url,
+        identity_arg.as_deref(),
+        dest_ref,
+        effective_name.as_deref(),
+        effective_email.as_deref(),
+        ssh,
+        &config,
+    )
 }
 
 /// Diagnose common Git remote, authorship, and SSH authentication issues in the current repository.
@@ -659,8 +825,11 @@ impl Default for CloneRepoInput {
     fn default() -> Self {
         Self {
             url: String::new(),
+            target_dir: None,
             identity: None,
             destination: None,
+            git_name: None,
+            git_email: None,
         }
     }
 }
