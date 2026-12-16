@@ -549,10 +549,17 @@ async fn tui_renders_identities_table_and_details_panel() {
     driver.settle_async().await;
 
     let snapshot = driver
-        .render_snapshot(100, 22)
+        .render_snapshot(100, 24)
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("v0.1.0"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("───"),
+        "missing divider/border:\n{snapshot}"
+    );
     assert!(
         snapshot.contains("Theme: Nyverune"),
         "snapshot:\n{snapshot}"
@@ -563,6 +570,28 @@ async fn tui_renders_identities_table_and_details_panel() {
         "snapshot:\n{snapshot}"
     );
     assert!(snapshot.contains("ed25519"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("[n] New") && snapshot.contains("[q] Quit"),
+        "missing centered bottom keybinds:\n{snapshot}"
+    );
+
+    // Verify outer canvas margin and framed corners (`┌` / `┘` or rounded `╭` / `╯`)
+    let lines: Vec<&str> = snapshot.lines().collect();
+    assert_eq!(
+        lines[0].trim(),
+        "",
+        "top outer margin should be blank:\n{snapshot}"
+    );
+    assert!(
+        lines[1].contains("Nysh") && lines[1].contains("v0.1.0"),
+        "main panel top border should carry title and version:\n{snapshot}"
+    );
+    let bottom_hints_row = lines[lines.len() - 3];
+    let hint_offset = bottom_hints_row.find("[n]").expect("bottom hints row");
+    assert!(
+        hint_offset > 4,
+        "bottom keybinds should be centered inside the bottom panel (offset={hint_offset}):\n{snapshot}"
+    );
 }
 
 #[tokio::test]
@@ -626,7 +655,7 @@ async fn tui_delete_modal_traps_focus_and_preserves_key_on_confirm() {
     let first_focus = driver.runtime.active_focus();
     assert!(first_focus.is_some());
 
-    let modal_snap = driver.render_snapshot(100, 22).expect("modal snapshot");
+    let modal_snap = driver.render_snapshot(100, 24).expect("modal snapshot");
     assert!(
         modal_snap.contains("Remove SSH Config Alias"),
         "snapshot:\n{modal_snap}"
@@ -635,6 +664,7 @@ async fn tui_delete_modal_traps_focus_and_preserves_key_on_confirm() {
         modal_snap.contains("[> Remove Alias <]"),
         "snapshot:\n{modal_snap}"
     );
+    assert!(modal_snap.contains("[ Cancel ]"), "snapshot:\n{modal_snap}");
 
     // Tab cycles inside focus trap (Remove Alias -> Cancel -> Remove Alias)
     driver.dispatch_event(&key(KeyCode::Tab));
