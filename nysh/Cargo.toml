@@ -5,17 +5,30 @@ description = "SSH identity manager for GitHub, built for the terminal with Nyru
 authors = ["Nyverune <nyverune@proton.me>"]
 license = "MIT"
 edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/nyverune/nysh"
+readme = "../README.md"
+keywords = ["ssh", "github", "tui", "cli", "nyrui"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 arboard = { version = "3.4", features = ["wayland-data-control"] }
 directories = "6.0.0"
 home = "0.5.12"
 nyrui = "0.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive", "strum_macros"] }
 strum_macros = "0.28.0"
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "time"] }
 toml = "1.1.8"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 # Read the optimization guideline for more details: https://ratatui.rs/recipes/apps/release-your-app/#optimizations
 [profile.release]
