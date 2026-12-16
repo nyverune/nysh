@@ -116,8 +116,76 @@ pub struct SshIdentity {
     pub public_key: String,
     /// Key fingerprint returned by `ssh-keygen -lf`, or a diagnostic note.
     pub fingerprint: String,
+    /// Whether `IdentitiesOnly yes` is set on this `Host` block.
+    pub identities_only: bool,
     /// Last authentication check status.
     pub auth_status: AuthStatus,
+}
+
+/// Output returned by `default` when inspecting or updating `ssh.default_identity`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DefaultIdentityInfo {
+    /// Active default SSH host alias in `config.toml`, if any.
+    pub default_identity: Option<String>,
+    /// Path to the persisted `config.toml`.
+    pub config_path: String,
+}
+
+impl CliOutput for DefaultIdentityInfo {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(
+            writer,
+            "Default Identity:\t{}",
+            self.default_identity.as_deref().unwrap_or("(none)")
+        )?;
+        writeln!(writer, "Config File:\t\t{}", self.config_path)
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(
+            writer,
+            "{}",
+            self.default_identity.as_deref().unwrap_or("(none)")
+        )
+    }
+}
+
+/// Output returned by `profile` when inspecting or updating per-identity Git authorship.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IdentityProfileInfo {
+    /// SSH host alias.
+    pub alias: String,
+    /// Configured local `git config user.name`.
+    pub git_name: Option<String>,
+    /// Configured local `git config user.email`.
+    pub git_email: Option<String>,
+    /// Whether this alias is currently `ssh.default_identity`.
+    pub is_default: bool,
+}
+
+impl CliOutput for IdentityProfileInfo {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(writer, "ALIAS\tGIT_NAME\tGIT_EMAIL\tDEFAULT")?;
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}",
+            self.alias,
+            self.git_name.as_deref().unwrap_or("-"),
+            self.git_email.as_deref().unwrap_or("-"),
+            if self.is_default { "yes" } else { "no" }
+        )
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}",
+            self.alias,
+            self.git_name.as_deref().unwrap_or("-"),
+            self.git_email.as_deref().unwrap_or("-"),
+            if self.is_default { "default" } else { "-" }
+        )
+    }
 }
 
 impl CliOutput for SshIdentity {
@@ -515,6 +583,7 @@ impl SshService {
             &req.host_name,
             user,
             key_path_str,
+            true,
             &self.ssh_dir,
         ))
     }
@@ -599,6 +668,7 @@ impl SshService {
             &req.host_name,
             user,
             stored_path,
+            true,
             &self.ssh_dir,
         ))
     }
@@ -772,6 +842,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
     let mut host_name = String::new();
     let mut user = String::new();
     let mut identity_file = String::new();
+    let mut identities_only = false;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -790,6 +861,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
                     &host_name,
                     &user,
                     &identity_file,
+                    identities_only,
                     ssh_dir,
                 ));
             }
@@ -797,12 +869,15 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
             host_name.clear();
             user.clear();
             identity_file.clear();
+            identities_only = false;
         } else if keyword.eq_ignore_ascii_case("hostname") {
             host_name = value.to_string();
         } else if keyword.eq_ignore_ascii_case("user") {
             user = value.to_string();
         } else if keyword.eq_ignore_ascii_case("identityfile") {
             identity_file = value.trim_matches('"').to_string();
+        } else if keyword.eq_ignore_ascii_case("identitiesonly") {
+            identities_only = value.eq_ignore_ascii_case("yes");
         }
     }
 
@@ -812,6 +887,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
             &host_name,
             &user,
             &identity_file,
+            identities_only,
             ssh_dir,
         ));
     }
@@ -924,6 +1000,7 @@ fn build_ssh_identity(
     host_name: &str,
     user: &str,
     identity_file: &str,
+    identities_only: bool,
     ssh_dir: &Path,
 ) -> SshIdentity {
     let expanded = expand_identity_path(identity_file, ssh_dir);
@@ -950,6 +1027,7 @@ fn build_ssh_identity(
         },
         public_key,
         fingerprint,
+        identities_only,
         auth_status: AuthStatus::NotTested,
     }
 }

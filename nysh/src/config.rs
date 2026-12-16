@@ -309,6 +309,39 @@ impl AppConfig {
             self.identities.remove(alias);
         }
     }
+
+    /// Replaces the entire [`IdentityProfile`] for `alias`, removing the entry when both fields
+    /// are empty.
+    pub fn replace_identity_profile(
+        &mut self,
+        alias: &str,
+        git_name: Option<String>,
+        git_email: Option<String>,
+    ) {
+        let profile = IdentityProfile {
+            git_name: git_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            git_email: git_email
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+        if profile.is_empty() {
+            self.identities.remove(alias);
+        } else {
+            self.identities.insert(alias.to_string(), profile);
+        }
+    }
+
+    /// Clears `ssh.default_identity` when it matches `alias`.
+    pub fn clear_default_if_matches(&mut self, alias: &str) -> bool {
+        if self.default_identity() == Some(alias) {
+            self.ssh.default_identity = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Loads configuration from an explicit `config_path`, falling back cleanly to defaults.
