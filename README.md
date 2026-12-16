@@ -34,21 +34,21 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 - Keep private keys in the user's normal SSH directory.
 - Provide both interactive and scriptable workflows.
 
-## Planned Features
+## Roadmap & Progress
 
-### v0.1 — SSH Identity Management
+### v0.1 — SSH Identity Management (Complete)
 
-- Detect existing SSH keys and configuration.
-- Generate Ed25519 key pairs.
-- Import existing keys.
-- Display and copy public keys.
-- Create SSH aliases for GitHub accounts.
-- Test authentication with GitHub.
-- Inspect existing SSH configuration.
-- Avoid overwriting existing keys or unrelated SSH configuration.
-- Provide clear errors and safe confirmations for destructive actions.
+- [x] Detect existing SSH keys and configuration (`~/.ssh/config` + untracked key discovery).
+- [x] Generate Ed25519 (and RSA/ECDSA/FIDO/PQ) key pairs via `ssh-keygen`.
+- [x] Import existing keys with path and Unix `0600` permission verification (`nysh import` / `i`).
+- [x] Display and copy public keys (`c` clipboard copy + details panel + JSON output).
+- [x] Create SSH aliases for GitHub and Git accounts (`Host`, `HostName`, `User`, `IdentityFile`, `IdentitiesOnly yes`).
+- [x] Test authentication with GitHub/GitLab (`nysh test <alias>` / `t`).
+- [x] Inspect existing SSH configuration, key health, and untracked keys (`nysh inspect` / `v`).
+- [x] Avoid overwriting existing keys or unrelated SSH configuration (preserves `Host *` and comments).
+- [x] Provide clear validation errors and focus-trapping confirmations for destructive actions (never deletes private keys on disk).
 
-### v0.2 — Git Repository Integration
+### v0.2 — Git Repository Integration (Next)
 
 - Detect the current Git repository.
 - Display its remote URL and SSH host alias.
@@ -83,6 +83,8 @@ The **headless CLI** (never enters raw terminal mode or allocates the TUI arena)
 nysh list --format table
 nysh list --host github --format json
 nysh create --alias github-work --host-name github.com --email dev@company.com
+nysh import --alias github-personal --key-path ~/.ssh/id_ed25519 --host-name github.com
+nysh inspect --format table
 nysh test github-work
 nysh delete github-work        # removes only ~/.ssh/config alias; preserves private keys
 ```
@@ -93,7 +95,7 @@ The **interactive TUI** launches when invoked with no subcommand:
 nysh
 ```
 
-Interactive shortcuts include `n` (new identity form with `FormState` validation), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
+Interactive shortcuts include `n` (new identity form with `FormState` validation), `i` (import existing private key), `v` (inspect SSH config & untracked keys), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
 
 ## Example: Multiple GitHub Accounts
 
