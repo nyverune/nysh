@@ -8,12 +8,15 @@
 //!   and runtime Nyverune/Light theme switching
 
 use nyrui::prelude::*;
-use nysh::build_application;
-use nysh::config::AppConfig;
+use nysh::config::{AppConfig, ConfigStore, load_config_from, save_config};
 use nysh::domain::{
     AuthStatus, SshService, classify_ssh_auth_output, parse_ssh_config, remove_host_block,
 };
+use nysh::git::{
+    GitService, RemoteProtocol, infer_repo_dir_name, parse_remote_url, rewrite_remote_url,
+};
 use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode};
+use nysh::{build_application, build_application_with_git};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -42,8 +45,89 @@ impl TempSshEnv {
     fn config(&self) -> AppConfig {
         AppConfig {
             ssh_config: self.dir.join("config").to_string_lossy().into_owned(),
+            config_path: self.dir.join("nysh_config.toml"),
             ..AppConfig::default()
         }
+    }
+
+    fn init_git_repo(&self, name: &str, remote_url: Option<&str>) -> PathBuf {
+        let repo_dir = self.dir.join(name);
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+
+        if let Some(url) = remote_url {
+            let status = Command::new("git")
+                .args(["remote", "add", "origin", url])
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git remote add");
+            assert!(status.success(), "git remote add failed");
+        }
+        repo_dir
+    }
+
+    fn init_bare_repo_with_commit(&self, name: &str) -> PathBuf {
+        let bare_dir = self.dir.join(format!("{name}.git"));
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .current_dir(&bare_dir)
+                .status()
+                .expect("git init --bare")
+                .success()
+        );
+
+        let seed_dir = self.dir.join(format!("{name}_seed"));
+        fs::create_dir_all(&seed_dir).expect("create seed dir");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&seed_dir)
+                .status()
+                .expect("git init seed")
+                .success()
+        );
+        fs::write(seed_dir.join("README.md"), "# seed\n").expect("write seed readme");
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&seed_dir)
+                .status()
+                .expect("git add")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Seed",
+                    "-c",
+                    "user.email=seed@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial",
+                ])
+                .current_dir(&seed_dir)
+                .status()
+                .expect("git commit")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-q", &bare_dir.to_string_lossy(), "HEAD"])
+                .current_dir(&seed_dir)
+                .status()
+                .expect("git push bare")
+                .success()
+        );
+        bare_dir
     }
 
     fn seed_identity(&self, alias: &str, host_name: &str, pub_line: &str) {
@@ -361,6 +445,12 @@ fn compiled_nysh_binary_help_runs_headlessly() {
     assert!(stdout.contains("delete"), "help:\n{stdout}");
     assert!(stdout.contains("test"), "help:\n{stdout}");
     assert!(stdout.contains("inspect"), "help:\n{stdout}");
+    assert!(stdout.contains("default"), "help:\n{stdout}");
+    assert!(stdout.contains("profile"), "help:\n{stdout}");
+    assert!(stdout.contains("repo"), "help:\n{stdout}");
+    assert!(stdout.contains("assign"), "help:\n{stdout}");
+    assert!(stdout.contains("clone"), "help:\n{stdout}");
+    assert!(stdout.contains("diagnose"), "help:\n{stdout}");
 }
 
 #[tokio::test]
@@ -553,7 +643,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("v0.1.0"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("v0.2.0"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
     assert!(
@@ -583,7 +673,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         "top outer margin should be blank:\n{snapshot}"
     );
     assert!(
-        lines[1].contains("Nysh") && lines[1].contains("v0.1.0"),
+        lines[1].contains("Nysh") && lines[1].contains("v0.2.0"),
         "main panel top border should carry title and version:\n{snapshot}"
     );
     let bottom_hints_row = lines[lines.len() - 3];
@@ -856,4 +946,769 @@ async fn tui_arrow_keys_navigate_datatable_and_forms_immediately_on_boot() {
 
     driver.dispatch_event(&key(KeyCode::Up));
     assert_eq!(driver.runtime.active_focus(), first_input);
+}
+
+// -----------------------------------------------------------------------------
+// 4. v0.2 Git Integration, Config Persistence, Clone & Diagnostics Tests
+// -----------------------------------------------------------------------------
+
+fn read_git_value(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn parses_and_rewrites_git_remote_urls_and_infers_repo_names() {
+    let scp = parse_remote_url("git@github.com:nyverune/nysh.git");
+    assert_eq!(scp.protocol, RemoteProtocol::SshScp);
+    assert_eq!(scp.user.as_deref(), Some("git"));
+    assert_eq!(scp.host.as_deref(), Some("github.com"));
+    assert_eq!(scp.repo_path, "nyverune/nysh.git");
+    assert_eq!(
+        rewrite_remote_url(&scp.raw, "github-work", "git").expect("rewrite scp"),
+        "git@github-work:nyverune/nysh.git"
+    );
+
+    let ssh_url = parse_remote_url("ssh://git@github.com:2222/org/service.git");
+    assert_eq!(ssh_url.protocol, RemoteProtocol::SshUrl);
+    assert_eq!(ssh_url.port, Some(2222));
+    assert_eq!(
+        rewrite_remote_url(&ssh_url.raw, "github-work", "git").expect("rewrite ssh://"),
+        "ssh://git@github-work:2222/org/service.git"
+    );
+
+    let https = parse_remote_url("https://github.com/nyverune/nysh.git");
+    assert_eq!(https.protocol, RemoteProtocol::Https);
+    assert_eq!(https.host.as_deref(), Some("github.com"));
+    assert_eq!(
+        rewrite_remote_url(&https.raw, "github-personal", "git").expect("rewrite https"),
+        "git@github-personal:nyverune/nysh.git"
+    );
+
+    assert!(rewrite_remote_url("/tmp/local-repo.git", "github-work", "git").is_err());
+
+    assert_eq!(
+        infer_repo_dir_name("git@github.com:nyverune/nysh.git").as_deref(),
+        Some("nysh")
+    );
+    assert_eq!(
+        infer_repo_dir_name("https://github.com/nyverune/nysh/").as_deref(),
+        Some("nysh")
+    );
+    assert_eq!(
+        infer_repo_dir_name("ssh://git@gitlab.com/team/sub/project.git").as_deref(),
+        Some("project")
+    );
+}
+
+#[test]
+fn config_persists_default_identity_and_per_identity_git_profiles() {
+    let env = TempSshEnv::new("config_persist");
+    let mut cfg = env.config();
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.upsert_identity_profile(
+        "github-personal",
+        Some(String::from("Nyverune")),
+        Some(String::from("personal@nyverune.dev")),
+    );
+    cfg.upsert_identity_profile(
+        "github-work",
+        Some(String::from("Nyverune Work")),
+        Some(String::from("dev@company.com")),
+    );
+    save_config(&cfg).expect("save config.toml");
+
+    let reloaded = load_config_from(&cfg.config_path);
+    assert_eq!(reloaded.default_identity(), Some("github-personal"));
+    let work = reloaded
+        .identity_profile("github-work")
+        .expect("work profile");
+    assert_eq!(work.git_name.as_deref(), Some("Nyverune Work"));
+    assert_eq!(work.git_email.as_deref(), Some("dev@company.com"));
+
+    let store = ConfigStore::new(reloaded);
+    let updated = store
+        .update_and_save(|c| {
+            c.clear_default_if_matches("github-personal");
+            c.replace_identity_profile("github-work", Some(String::from("Work Only")), None);
+        })
+        .expect("update_and_save");
+    assert_eq!(updated.default_identity(), None);
+    let persisted = load_config_from(&cfg.config_path);
+    assert_eq!(persisted.default_identity(), None);
+    assert_eq!(
+        persisted
+            .identity_profile("github-work")
+            .and_then(|p| p.git_name.as_deref()),
+        Some("Work Only")
+    );
+    assert_eq!(
+        persisted
+            .identity_profile("github-work")
+            .and_then(|p| p.git_email.as_deref()),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cli_default_identity_and_profile_persist_to_config_toml() {
+    let env = TempSshEnv::new("cli_default_profile");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWorkKey dev@company.com",
+    );
+
+    let cfg_path = env.config().config_path;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    // Unknown alias -> NotFound (2)
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "default", "nonexistent"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(2));
+
+    // Set default identity
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "plain", "default", "github-work"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "github-work");
+    assert_eq!(
+        load_config_from(&cfg_path).default_identity(),
+        Some("github-work")
+    );
+
+    // Invalid email on profile -> validation (65)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "profile",
+                "github-work",
+                "--git-email",
+                "not-an-email",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+
+    // Save valid profile
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "json",
+                "profile",
+                "github-work",
+                "--git-name",
+                "Nyverune Work",
+                "--git-email",
+                "dev@company.com",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("Nyverune Work"), "json:\n{json}");
+    assert!(json.contains("dev@company.com"), "json:\n{json}");
+    assert!(json.contains("\"is_default\": true"), "json:\n{json}");
+
+    // Clear default identity
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "plain", "default", "--clear"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "(none)");
+    assert_eq!(load_config_from(&cfg_path).default_identity(), None);
+}
+
+#[tokio::test]
+async fn cli_repo_diagnose_and_assign_require_confirmation_before_mutating() {
+    let env = TempSshEnv::new("cli_repo_assign");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWorkKey dev@company.com",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            env.key_path("github-work"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod 600");
+    }
+
+    let mut cfg = env.config();
+    cfg.upsert_identity_profile(
+        "github-work",
+        Some(String::from("Nyverune Work")),
+        Some(String::from("dev@company.com")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let repo_dir = env.init_git_repo("demo-repo", Some("https://github.com/nyverune/demo.git"));
+    let git = GitService::with_working_dir(&repo_dir);
+
+    // `nysh repo` detects repo + warns about HTTPS remote
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(cfg.clone(), env.service(), git.clone())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "repo"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let repo_json = String::from_utf8_lossy(&stdout);
+    assert!(repo_json.contains("remote.https"), "json:\n{repo_json}");
+    assert!(
+        repo_json.contains("https://github.com/nyverune/demo.git"),
+        "json:\n{repo_json}"
+    );
+
+    // `nysh assign github-work` without `--yes` previews ONLY and does NOT mutate remote
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), git.clone())
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "assign", "github-work"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let preview = String::from_utf8_lossy(&stdout);
+    assert!(preview.contains("PREVIEW"), "preview:\n{preview}");
+    assert!(
+        preview.contains("git@github-work:nyverune/demo.git"),
+        "preview:\n{preview}"
+    );
+    assert!(preview.contains("--yes"), "preview:\n{preview}");
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "https://github.com/nyverune/demo.git",
+        "preview must NOT modify remote URL"
+    );
+
+    // `nysh assign github-work --yes` applies remote URL and local Git authorship
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "table",
+                "assign",
+                "github-work",
+                "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(String::from_utf8_lossy(&stdout).contains("APPLIED"));
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-work:nyverune/demo.git"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "--get", "user.name"]),
+        "Nyverune Work"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "--get", "user.email"]),
+        "dev@company.com"
+    );
+
+    // `nysh diagnose` now reports matched identity and matching authorship
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git)
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "diagnose"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let diag_json = String::from_utf8_lossy(&stdout);
+    assert!(diag_json.contains("remote.matched"), "diag:\n{diag_json}");
+    assert!(
+        diag_json.contains("git.authorship_ok"),
+        "diag:\n{diag_json}"
+    );
+}
+
+#[tokio::test]
+async fn cli_clone_rewrites_url_uses_default_identity_and_configures_authorship() {
+    let env = TempSshEnv::new("cli_clone");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWork dev@company.com",
+    );
+
+    let bare_repo = env.init_bare_repo_with_commit("sample");
+    let workspace = env.dir.join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+
+    let bare_str = bare_repo.to_string_lossy().into_owned();
+    let git = GitService::with_working_dir(&workspace)
+        .with_git_config(
+            format!("url.{bare_str}.insteadOf"),
+            "git@github-personal:nyverune/sample.git",
+        )
+        .with_git_config(
+            format!("url.{bare_str}.insteadOf"),
+            "git@github-work:nyverune/sample.git",
+        );
+
+    // 1. Without default_identity and without --identity -> validation error (65)
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(env.config(), env.service(), git.clone())
+        .run_with_args_and_io(
+            ["nysh", "clone", "https://github.com/nyverune/sample.git"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+
+    // Configure default_identity + per-identity profiles
+    let mut cfg = env.config();
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.upsert_identity_profile(
+        "github-personal",
+        Some(String::from("Nyverune Personal")),
+        Some(String::from("personal@nyverune.dev")),
+    );
+    cfg.upsert_identity_profile(
+        "github-work",
+        Some(String::from("Nyverune Work")),
+        Some(String::from("dev@company.com")),
+    );
+    save_config(&cfg).expect("save config");
+
+    // 2. Clone omitting `--identity` -> falls back to `default_identity` (`github-personal`)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "json",
+                "clone",
+                "https://github.com/nyverune/sample.git",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let cloned_default = workspace.join("sample");
+    assert!(cloned_default.join("README.md").exists());
+    assert_eq!(
+        read_git_value(&cloned_default, &["remote", "get-url", "origin"]),
+        "git@github-personal:nyverune/sample.git"
+    );
+    assert_eq!(
+        read_git_value(
+            &cloned_default,
+            &["config", "--local", "--get", "user.name"]
+        ),
+        "Nyverune Personal"
+    );
+    assert_eq!(
+        read_git_value(
+            &cloned_default,
+            &["config", "--local", "--get", "user.email"]
+        ),
+        "personal@nyverune.dev"
+    );
+
+    // 3. Clone with explicit `--identity github-work --destination work-copy`
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git)
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "table",
+                "clone",
+                "git@github.com:nyverune/sample.git",
+                "--identity",
+                "github-work",
+                "--destination",
+                "work-copy",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let cloned_work = workspace.join("work-copy");
+    assert!(cloned_work.join("README.md").exists());
+    assert_eq!(
+        read_git_value(&cloned_work, &["remote", "get-url", "origin"]),
+        "git@github-work:nyverune/sample.git"
+    );
+    assert_eq!(
+        read_git_value(&cloned_work, &["config", "--local", "--get", "user.name"]),
+        "Nyverune Work"
+    );
+    assert_eq!(
+        read_git_value(&cloned_work, &["config", "--local", "--get", "user.email"]),
+        "dev@company.com"
+    );
+}
+
+#[tokio::test]
+async fn tui_profile_editor_and_default_identity_badge_persist_to_config() {
+    let env = TempSshEnv::new("tui_profile_default");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWork dev@company.com",
+    );
+
+    let cfg = env.config();
+    let cfg_path = cfg.config_path.clone();
+    let ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone())),
+    );
+    let mut driver = NyshTuiDriver::new(ctx, cfg, ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // Press `s` to mark selected identity as default
+    driver.dispatch_event(&key(KeyCode::Char('s')));
+    driver.settle_async().await;
+
+    let snap_default = driver.render_snapshot(100, 24).expect("default snapshot");
+    assert!(
+        snap_default.contains("Details: github-work [default]"),
+        "snapshot:\n{snap_default}"
+    );
+    assert!(
+        snap_default.contains("github-work ★"),
+        "snapshot:\n{snap_default}"
+    );
+    assert_eq!(
+        load_config_from(&cfg_path).default_identity(),
+        Some("github-work")
+    );
+
+    // Press `p` to open Git authorship profile editor
+    driver.dispatch_event(&key(KeyCode::Char('p')));
+    assert_eq!(driver.current_route(), NyshRoute::Profile);
+
+    // Invalid email triggers shared validation error
+    driver.send_msg(NyshMsg::SetProfileGitEmail(String::from("bad-email")));
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let invalid = driver.render_snapshot(100, 24).expect("invalid profile");
+    assert_eq!(driver.current_route(), NyshRoute::Profile);
+    assert!(
+        invalid.contains("Email must look like user@domain"),
+        "snapshot:\n{invalid}"
+    );
+
+    // Valid name & email persist and display in Details panel
+    driver.send_msg(NyshMsg::SetProfileGitName(String::from("Nyverune Work")));
+    driver.send_msg(NyshMsg::SetProfileGitEmail(String::from("dev@company.com")));
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    let after = driver.render_snapshot(100, 24).expect("after profile save");
+    assert!(
+        after.contains("Nyverune Work <dev@company.com>"),
+        "snapshot:\n{after}"
+    );
+}
+
+#[tokio::test]
+async fn tui_repo_view_displays_diagnostics_and_confirms_remote_update_via_modal() {
+    let env = TempSshEnv::new("tui_repo_assign");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWork dev@company.com",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            env.key_path("github-work"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod 600");
+    }
+
+    let mut cfg = env.config();
+    cfg.upsert_identity_profile(
+        "github-work",
+        Some(String::from("Nyverune Work")),
+        Some(String::from("dev@company.com")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let repo_dir = env.init_git_repo("tui-repo", Some("git@github.com:nyverune/nysh.git"));
+    let ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone()))
+            .with_service(GitService::with_working_dir(&repo_dir)),
+    );
+    let mut driver = NyshTuiDriver::new(ctx, cfg, ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // Press `g` -> Git Repository view
+    driver.dispatch_event(&key(KeyCode::Char('g')));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::Repo);
+
+    let repo_snap = driver.render_snapshot(110, 24).expect("repo snapshot");
+    assert!(
+        repo_snap.contains("Git Repository Integration"),
+        "snapshot:\n{repo_snap}"
+    );
+    assert!(
+        repo_snap.contains("git@github.com:nyverune/nysh.git"),
+        "snapshot:\n{repo_snap}"
+    );
+    assert!(
+        repo_snap.contains("uses raw host `github.com`"),
+        "snapshot:\n{repo_snap}"
+    );
+
+    // Press `a` -> opens focus-trapping confirmation modal showing proposed change
+    driver.dispatch_event(&key(KeyCode::Char('a')));
+    driver.settle_async().await;
+    assert_eq!(driver.runtime.overlays.len(), 1);
+
+    let modal_snap = driver.render_snapshot(110, 24).expect("assign modal");
+    assert!(
+        modal_snap.contains("Assign Identity `github-work` to Repo"),
+        "snapshot:\n{modal_snap}"
+    );
+    assert!(
+        modal_snap.contains("git@github-work:nyverune/nysh.git"),
+        "snapshot:\n{modal_snap}"
+    );
+    assert!(
+        modal_snap.contains("[> Apply Change <]"),
+        "snapshot:\n{modal_snap}"
+    );
+    // Remote MUST remain unchanged prior to confirmation
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github.com:nyverune/nysh.git"
+    );
+
+    // Confirm with Enter -> applies remote URL & local authorship, refreshes Repo view
+    driver.dispatch_event(&key(KeyCode::Enter));
+    driver.settle_async().await;
+
+    assert!(driver.runtime.overlays.is_empty());
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-work:nyverune/nysh.git"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "--get", "user.name"]),
+        "Nyverune Work"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "--get", "user.email"]),
+        "dev@company.com"
+    );
+
+    let after_snap = driver.render_snapshot(110, 24).expect("after assign");
+    assert!(
+        after_snap.contains("id: github-work"),
+        "snapshot:\n{after_snap}"
+    );
+}
+
+#[tokio::test]
+async fn tui_clone_view_validates_previews_and_clones_with_authorship() {
+    let env = TempSshEnv::new("tui_clone");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPersonal personal@nyverune.dev",
+    );
+
+    let bare_repo = env.init_bare_repo_with_commit("tui-clone-src");
+    let workspace = env.dir.join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let bare_str = bare_repo.to_string_lossy().into_owned();
+
+    let mut cfg = env.config();
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.upsert_identity_profile(
+        "github-personal",
+        Some(String::from("Nyverune")),
+        Some(String::from("personal@nyverune.dev")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let git = GitService::with_working_dir(&workspace).with_git_config(
+        format!("url.{bare_str}.insteadOf"),
+        "git@github-personal:nyverune/cloned-tui.git",
+    );
+
+    let ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone()))
+            .with_service(git),
+    );
+    let mut driver = NyshTuiDriver::new(ctx, cfg, ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // Press `k` -> Clone view pre-filled with `default_identity`
+    driver.dispatch_event(&key(KeyCode::Char('k')));
+    assert_eq!(driver.current_route(), NyshRoute::Clone);
+
+    // Submitting empty URL renders shared validation error
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let invalid = driver.render_snapshot(110, 24).expect("invalid clone");
+    assert!(
+        invalid.contains("Repository URL is required"),
+        "snapshot:\n{invalid}"
+    );
+
+    // Enter URL -> live rewritten SSH URL & author preview appears
+    driver.send_msg(NyshMsg::SetCloneUrl(String::from(
+        "https://github.com/nyverune/cloned-tui.git",
+    )));
+    let preview = driver.render_snapshot(110, 24).expect("clone preview");
+    assert!(
+        preview.contains("Preview: git@github-personal:nyverune/cloned-tui.git"),
+        "snapshot:\n{preview}"
+    );
+    assert!(
+        preview.contains("Author: Nyverune <personal@nyverune.dev>"),
+        "snapshot:\n{preview}"
+    );
+
+    // Submit -> clones repo and configures local Git authorship
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    let cloned_dir = workspace.join("cloned-tui");
+    assert!(cloned_dir.join("README.md").exists());
+    assert_eq!(
+        read_git_value(&cloned_dir, &["remote", "get-url", "origin"]),
+        "git@github-personal:nyverune/cloned-tui.git"
+    );
+    assert_eq!(
+        read_git_value(&cloned_dir, &["config", "--local", "--get", "user.name"]),
+        "Nyverune"
+    );
+    assert_eq!(
+        read_git_value(&cloned_dir, &["config", "--local", "--get", "user.email"]),
+        "personal@nyverune.dev"
+    );
 }
