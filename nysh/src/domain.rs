@@ -211,6 +211,124 @@ impl CliOutput for AuthCheckResult {
     }
 }
 
+/// Parameters for importing an existing private key file into `~/.ssh/config`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportIdentityRequest {
+    /// SSH config `Host` alias (e.g. `"github-personal"`).
+    pub alias: String,
+    /// Path to an existing private key file on disk (never copied or modified).
+    pub key_path: String,
+    /// Target SSH `HostName` (e.g. `"github.com"`).
+    pub host_name: String,
+    /// SSH `User` (defaults to `"git"`).
+    pub user: String,
+}
+
+/// Health diagnostic summary for a single configured [`SshIdentity`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IdentityHealth {
+    /// Configured SSH `Host` alias.
+    pub alias: String,
+    /// Target `HostName`.
+    pub host_name: String,
+    /// Configured `IdentityFile` path.
+    pub key_path: String,
+    /// Whether the private key file exists on disk.
+    pub private_key_exists: bool,
+    /// Whether `<IdentityFile>.pub` exists on disk.
+    pub public_key_exists: bool,
+    /// Whether private key permissions are safe (`0600`/`0400` on Unix; always `true` on non-Unix).
+    pub permissions_safe: bool,
+    /// Detected warning or issue description, if any.
+    pub issue: Option<String>,
+}
+
+/// An existing key pair discovered in `~/.ssh` that is not referenced by any `Host` entry
+/// in `~/.ssh/config`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DiscoveredKey {
+    /// Private key file path on disk.
+    pub key_path: String,
+    /// Detected OpenSSH key algorithm from `<key>.pub`.
+    pub key_type: Algorithm,
+    /// Key fingerprint returned by `ssh-keygen -lf`.
+    pub fingerprint: String,
+}
+
+/// Structured SSH configuration and key directory inspection report returned by `inspect_ssh`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SshInspection {
+    /// Managed SSH directory path.
+    pub ssh_dir: String,
+    /// Managed OpenSSH config file path.
+    pub config_path: String,
+    /// Whether `config_path` exists on disk.
+    pub config_exists: bool,
+    /// Per-identity health diagnostics for configured `Host` entries.
+    pub identities: Vec<IdentityHealth>,
+    /// Existing SSH keys in `ssh_dir` not currently mapped to any `Host` alias.
+    pub untracked_keys: Vec<DiscoveredKey>,
+    /// Non-secret OpenSSH config file lines for inspection.
+    pub config_lines: Vec<String>,
+}
+
+impl CliOutput for SshInspection {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(writer, "SSH Directory:\t{}", self.ssh_dir)?;
+        writeln!(
+            writer,
+            "SSH Config:\t{} ({})",
+            self.config_path,
+            if self.config_exists {
+                "found"
+            } else {
+                "missing"
+            }
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "CONFIGURED ALIASES ({})", self.identities.len())?;
+        writeln!(writer, "ALIAS\tHOSTNAME\tKEY_PATH\tHEALTH")?;
+        for entry in &self.identities {
+            let health = entry.issue.as_deref().unwrap_or("ok");
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{health}",
+                entry.alias, entry.host_name, entry.key_path
+            )?;
+        }
+        writeln!(writer)?;
+        writeln!(writer, "UNTRACKED KEYS ({})", self.untracked_keys.len())?;
+        writeln!(writer, "KEY_PATH\tTYPE\tFINGERPRINT")?;
+        for key in &self.untracked_keys {
+            writeln!(
+                writer,
+                "{}\t{}\t{}",
+                key.key_path, key.key_type, key.fingerprint
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        for entry in &self.identities {
+            let health = entry.issue.as_deref().unwrap_or("ok");
+            writeln!(
+                writer,
+                "configured\t{}\t{}\t{}\t{health}",
+                entry.alias, entry.host_name, entry.key_path
+            )?;
+        }
+        for key in &self.untracked_keys {
+            writeln!(
+                writer,
+                "untracked\t{}\t{}\t{}",
+                key.key_path, key.key_type, key.fingerprint
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Parameters for generating a new SSH key pair and registering its SSH config alias.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateIdentityRequest {
@@ -376,26 +494,13 @@ impl SshService {
         }
 
         let mut existing_config = fs::read_to_string(&self.config_path).unwrap_or_default();
-        if !existing_config.is_empty() && !existing_config.ends_with('\n') {
-            existing_config.push('\n');
-        }
-        if !existing_config.is_empty() {
-            existing_config.push('\n');
-        }
-
-        let user = if req.user.trim().is_empty() {
-            "git"
-        } else {
-            req.user.trim()
-        };
-
-        let block = format!(
-            "Host {alias}\n    HostName {host}\n    User {user}\n    IdentityFile {key}\n    IdentitiesOnly yes\n",
-            alias = req.alias,
-            host = req.host_name,
-            key = key_path.display(),
+        append_host_block(
+            &mut existing_config,
+            &req.alias,
+            &req.host_name,
+            &req.user,
+            key_path_str,
         );
-        existing_config.push_str(&block);
 
         fs::write(&self.config_path, existing_config).map_err(|err| {
             AppError::external(format!(
@@ -404,6 +509,7 @@ impl SshService {
             ))
         })?;
 
+        let user = normalized_user(&req.user);
         Ok(build_ssh_identity(
             &req.alias,
             &req.host_name,
@@ -411,6 +517,161 @@ impl SshService {
             key_path_str,
             &self.ssh_dir,
         ))
+    }
+
+    /// Imports an existing private key into `config_path` under a new `Host` alias without
+    /// copying, overwriting, or modifying the key file.
+    ///
+    /// Enforces Nysh security principles:
+    /// - Verifies the key file exists and is a regular file.
+    /// - Rejects overly permissive private keys on Unix (`mode & 0o077 != 0`) with
+    ///   [`ErrorKind::PermissionDenied`].
+    /// - Rejects duplicate `Host` aliases with [`ErrorKind::Conflict`].
+    pub fn import_key(&self, req: ImportIdentityRequest) -> Result<SshIdentity, AppError> {
+        ensure_ssh_dir(&self.ssh_dir).map_err(|err| {
+            AppError::external(format!(
+                "failed to create SSH directory {}: {err}",
+                self.ssh_dir.display()
+            ))
+        })?;
+
+        let existing = self.list(None)?;
+        if existing.iter().any(|item| item.alias == req.alias) {
+            return Err(AppError::conflict(format!(
+                "SSH host alias `{}` already exists in {}",
+                req.alias,
+                self.config_path.display()
+            )));
+        }
+
+        let resolved = expand_identity_path(req.key_path.trim(), &self.ssh_dir);
+        let metadata = fs::metadata(&resolved).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                AppError::not_found(format!(
+                    "SSH private key not found at {}",
+                    resolved.display()
+                ))
+            } else {
+                AppError::external(format!(
+                    "cannot inspect key file {}: {err}",
+                    resolved.display()
+                ))
+            }
+        })?;
+
+        if !metadata.is_file() {
+            let mut errs = ValidationErrors::new();
+            errs.add(
+                "key_path",
+                format!("`{}` is not a regular file", resolved.display()),
+            );
+            return Err(AppError::validation(errs));
+        }
+
+        if !has_safe_private_key_permissions(&metadata) {
+            return Err(AppError::permission_denied(format!(
+                "private key `{}` has overly open permissions; run `chmod 600 {}` before importing",
+                resolved.display(),
+                resolved.display()
+            )));
+        }
+
+        let stored_path = req.key_path.trim();
+        let mut existing_config = fs::read_to_string(&self.config_path).unwrap_or_default();
+        append_host_block(
+            &mut existing_config,
+            &req.alias,
+            &req.host_name,
+            &req.user,
+            stored_path,
+        );
+
+        fs::write(&self.config_path, existing_config).map_err(|err| {
+            AppError::external(format!(
+                "failed to write {}: {err}",
+                self.config_path.display()
+            ))
+        })?;
+
+        let user = normalized_user(&req.user);
+        Ok(build_ssh_identity(
+            &req.alias,
+            &req.host_name,
+            user,
+            stored_path,
+            &self.ssh_dir,
+        ))
+    }
+
+    /// Inspects `config_path` and `ssh_dir`, reporting per-identity health diagnostics,
+    /// untracked key pairs in `ssh_dir`, and non-secret SSH config lines.
+    pub fn inspect(&self) -> Result<SshInspection, AppError> {
+        let (config_exists, raw_config) = match fs::read_to_string(&self.config_path) {
+            Ok(text) => (true, text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (false, String::new()),
+            Err(err) => {
+                return Err(AppError::external(format!(
+                    "failed to read {}: {err}",
+                    self.config_path.display()
+                )));
+            }
+        };
+
+        let parsed = parse_ssh_config(&raw_config, &self.ssh_dir);
+        let mut tracked_paths: Vec<PathBuf> = Vec::new();
+        let mut identities = Vec::with_capacity(parsed.len());
+
+        for item in &parsed {
+            let expanded = expand_identity_path(&item.key_path, &self.ssh_dir);
+            if !item.key_path.is_empty() {
+                tracked_paths.push(canonical_or_raw(&expanded));
+            }
+            let private_meta = if item.key_path.is_empty() {
+                None
+            } else {
+                fs::metadata(&expanded).ok()
+            };
+            let private_key_exists = private_meta.as_ref().is_some_and(fs::Metadata::is_file);
+            let pub_path = PathBuf::from(format!("{}.pub", expanded.display()));
+            let public_key_exists = !item.key_path.is_empty() && pub_path.is_file();
+            let permissions_safe = private_meta
+                .as_ref()
+                .is_none_or(has_safe_private_key_permissions);
+
+            let issue = if item.key_path.is_empty() {
+                Some(String::from("no IdentityFile configured"))
+            } else if !private_key_exists {
+                Some(String::from("private key file missing"))
+            } else if !permissions_safe {
+                Some(String::from("insecure key permissions (run chmod 600)"))
+            } else if !public_key_exists {
+                Some(String::from("matching .pub file missing"))
+            } else {
+                None
+            };
+
+            identities.push(IdentityHealth {
+                alias: item.alias.clone(),
+                host_name: item.host_name.clone(),
+                key_path: item.key_path.clone(),
+                private_key_exists,
+                public_key_exists,
+                permissions_safe,
+                issue,
+            });
+        }
+
+        let untracked_keys = discover_untracked_keys(&self.ssh_dir, &tracked_paths);
+        let config_lines = raw_config.lines().map(ToOwned::to_owned).collect();
+
+        Ok(SshInspection {
+            ssh_dir: self.ssh_dir.display().to_string(),
+            config_path: self.config_path.display().to_string(),
+            config_exists,
+            identities,
+            untracked_keys,
+            config_lines,
+        })
     }
 
     /// Safely removes a `Host` block matching `alias` from `config_path` while preserving
@@ -691,6 +952,87 @@ fn build_ssh_identity(
         fingerprint,
         auth_status: AuthStatus::NotTested,
     }
+}
+
+fn normalized_user(user: &str) -> &str {
+    let trimmed = user.trim();
+    if trimmed.is_empty() { "git" } else { trimmed }
+}
+
+fn append_host_block(
+    existing_config: &mut String,
+    alias: &str,
+    host_name: &str,
+    user: &str,
+    key_path: &str,
+) {
+    if !existing_config.is_empty() && !existing_config.ends_with('\n') {
+        existing_config.push('\n');
+    }
+    if !existing_config.is_empty() {
+        existing_config.push('\n');
+    }
+    let user = normalized_user(user);
+    existing_config.push_str(&format!(
+        "Host {alias}\n    HostName {host_name}\n    User {user}\n    IdentityFile {key_path}\n    IdentitiesOnly yes\n",
+    ));
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn has_safe_private_key_permissions(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+fn discover_untracked_keys(ssh_dir: &Path, tracked_paths: &[PathBuf]) -> Vec<DiscoveredKey> {
+    let Ok(entries) = fs::read_dir(ssh_dir) else {
+        return Vec::new();
+    };
+
+    let mut discovered = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "pub" {
+            continue;
+        }
+
+        let private_path = path.with_extension("");
+        if !private_path.is_file() {
+            continue;
+        }
+        let canon = canonical_or_raw(&private_path);
+        if tracked_paths.iter().any(|tracked| tracked == &canon) {
+            continue;
+        }
+
+        let (_, key_type) = read_public_key(&private_path);
+        let fingerprint = read_fingerprint(&private_path);
+        discovered.push(DiscoveredKey {
+            key_path: private_path.display().to_string(),
+            key_type,
+            fingerprint,
+        });
+    }
+
+    discovered.sort_by(|a, b| a.key_path.cmp(&b.key_path));
+    discovered
 }
 
 fn ensure_ssh_dir(path: &Path) -> io::Result<()> {
