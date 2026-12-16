@@ -67,6 +67,28 @@ impl TempSshEnv {
     fn key_path(&self, alias: &str) -> PathBuf {
         self.dir.join(format!("id_ed25519_{alias}"))
     }
+
+    fn write_untracked_key(&self, filename: &str, mode_octal: u32) -> PathBuf {
+        let priv_path = self.dir.join(filename);
+        let pub_path = self.dir.join(format!("{filename}.pub"));
+        fs::write(&priv_path, "FAKE PRIVATE KEY CONTENT\n").expect("write untracked priv");
+        fs::write(
+            &pub_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestUntrackedKey untracked@nyverune.dev\n",
+        )
+        .expect("write untracked pub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&priv_path, fs::Permissions::from_mode(mode_octal))
+                .expect("set key permissions");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode_octal;
+        }
+        priv_path
+    }
 }
 
 impl Drop for TempSshEnv {
@@ -335,8 +357,178 @@ fn compiled_nysh_binary_help_runs_headlessly() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("list"), "help:\n{stdout}");
     assert!(stdout.contains("create"), "help:\n{stdout}");
+    assert!(stdout.contains("import"), "help:\n{stdout}");
     assert!(stdout.contains("delete"), "help:\n{stdout}");
     assert!(stdout.contains("test"), "help:\n{stdout}");
+    assert!(stdout.contains("inspect"), "help:\n{stdout}");
+}
+
+#[tokio::test]
+async fn cli_import_checks_permissions_and_preserves_existing_key() {
+    let env = TempSshEnv::new("cli_import");
+    let insecure_key = env.write_untracked_key("id_ed25519_open", 0o644);
+    let safe_key = env.write_untracked_key("id_ed25519_existing", 0o600);
+
+    // Rejects `.pub` path with validation exit code 65
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "import",
+                "--alias",
+                "github-existing",
+                "--key-path",
+                &format!("{}.pub", safe_key.display()),
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+
+    // Rejects missing key file with NotFound exit code 2
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "import",
+                "--alias",
+                "github-missing",
+                "--key-path",
+                &env.dir.join("does_not_exist").to_string_lossy(),
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(2));
+
+    // On Unix, rejects overly permissive private keys with EX_NOPERM (77)
+    #[cfg(unix)]
+    {
+        stdout.clear();
+        stderr.clear();
+        let code = build_application(env.config(), env.service())
+            .run_with_args_and_io(
+                [
+                    "nysh",
+                    "import",
+                    "--alias",
+                    "github-open",
+                    "--key-path",
+                    &insecure_key.to_string_lossy(),
+                ],
+                false,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+        assert_eq!(code, ExitCode::from(77));
+        assert!(String::from_utf8_lossy(&stderr).contains("chmod 600"));
+    }
+    #[cfg(not(unix))]
+    let _ = insecure_key;
+
+    // Imports safe 0600 key without touching key contents
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "plain",
+                "import",
+                "--alias",
+                "github-existing",
+                "--key-path",
+                &safe_key.to_string_lossy(),
+                "--host-name",
+                "github.com",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(String::from_utf8_lossy(&stdout).contains("github-existing\tgithub.com\ted25519"));
+    assert_eq!(
+        fs::read_to_string(&safe_key).expect("read imported key"),
+        "FAKE PRIVATE KEY CONTENT\n"
+    );
+}
+
+#[tokio::test]
+async fn cli_inspect_reports_configured_health_and_untracked_keys() {
+    let env = TempSshEnv::new("cli_inspect");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWorkKey dev@work.example",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            env.key_path("github-work"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod 600");
+    }
+    let untracked = env.write_untracked_key("id_ed25519_orphan", 0o600);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "inspect"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("\"github-work\""), "json:\n{json}");
+    assert!(
+        json.contains(
+            &untracked
+                .file_name()
+                .expect("filename")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "json:\n{json}"
+    );
+
+    // Table format renders both sections
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "inspect"],
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let table = String::from_utf8_lossy(&stdout);
+    assert!(table.contains("CONFIGURED ALIASES (1)"), "table:\n{table}");
+    assert!(table.contains("UNTRACKED KEYS (1)"), "table:\n{table}");
 }
 
 // -----------------------------------------------------------------------------
@@ -492,4 +684,72 @@ async fn tui_command_palette_switches_theme_and_quit_modal_exits() {
 
     driver.dispatch_event(&key(KeyCode::Char('y')));
     assert!(driver.should_quit());
+}
+
+#[tokio::test]
+async fn tui_import_and_inspect_routes_work_end_to_end() {
+    let env = TempSshEnv::new("tui_import_inspect");
+    let untracked = env.write_untracked_key("id_ed25519_discovered", 0o600);
+
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // `v` opens SSH Config & Key Inspector and lists the untracked key
+    driver.dispatch_event(&key(KeyCode::Char('v')));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::Inspect);
+
+    let inspect_snap = driver
+        .render_snapshot(110, 22)
+        .expect("render inspect route");
+    assert!(
+        inspect_snap.contains("Untracked SSH Keys in Directory (1)"),
+        "snapshot:\n{inspect_snap}"
+    );
+    assert!(
+        inspect_snap.contains("id_ed25519_discovered"),
+        "snapshot:\n{inspect_snap}"
+    );
+
+    // `Esc` returns to Identities list
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+
+    // `i` opens Import Existing SSH Key route
+    driver.dispatch_event(&key(KeyCode::Char('i')));
+    assert_eq!(driver.current_route(), NyshRoute::Import);
+
+    // Submitting empty form renders shared validation diagnostics
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let invalid = driver
+        .render_snapshot(100, 22)
+        .expect("render import validation");
+    assert!(
+        invalid.contains("Alias is required"),
+        "snapshot:\n{invalid}"
+    );
+    assert!(
+        invalid.contains("Private key path is required"),
+        "snapshot:\n{invalid}"
+    );
+
+    // Fill valid import fields and submit via Ctrl+S
+    driver.send_msg(NyshMsg::SetImportAlias(String::from("github-imported")));
+    driver.send_msg(NyshMsg::SetImportKeyPath(
+        untracked.to_string_lossy().into_owned(),
+    ));
+    driver.send_msg(NyshMsg::SetImportHostName(String::from("github.com")));
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    let after = driver
+        .render_snapshot(100, 22)
+        .expect("render after import");
+    assert!(after.contains("github-imported"), "snapshot:\n{after}");
+    assert!(
+        after.contains("Imported `github-imported`"),
+        "snapshot:\n{after}"
+    );
 }
