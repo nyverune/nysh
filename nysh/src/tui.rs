@@ -22,7 +22,8 @@ use crate::actions::{
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::{
     AuthCheckResult, AuthStatus, DefaultIdentityInfo, IdentityList, IdentityProfileInfo,
-    RemovedIdentity, SshIdentity, SshInspection, SshService,
+    RemovedIdentity, SshIdentity, SshInspection, SshService, recovery_hint_for_auth_failure,
+    suggest_alias_from_key_path,
 };
 use crate::git::{
     CloneProgressSnapshot, CloneProgressTracker, CloneRepoResult, DiagnosticSeverity,
@@ -210,6 +211,14 @@ pub enum NyshShortcut {
     DiagnoseRepoAuth,
     /// Refresh current Repo view (`r` in Repo view).
     RefreshRepo,
+    /// Open live search/filter bar on Identities view (`/`).
+    StartFilter,
+    /// Clear active filter on Identities view (`Esc`).
+    ClearFilter,
+    /// Adopt highlighted untracked SSH key from Inspect view into Import form (`Enter` / `i`).
+    AdoptUntrackedKey,
+    /// Open keyboard shortcuts & quick-guide help modal (`?`).
+    OpenHelp,
     /// Toggle Nyverune / Light theme at runtime (`Ctrl+T`).
     ToggleTheme,
     /// Submit active form (`Ctrl+S`).
@@ -243,6 +252,10 @@ impl NyshShortcut {
             Self::PrevAssignIdentity | Self::NextAssignIdentity => "Identity",
             Self::DiagnoseRepoAuth => "Test Auth",
             Self::RefreshRepo => "Refresh",
+            Self::StartFilter => "Filter",
+            Self::ClearFilter => "Clear",
+            Self::AdoptUntrackedKey => "Adopt Key",
+            Self::OpenHelp => "Help",
             Self::ToggleTheme => "Theme",
             Self::SubmitForm => "Submit",
             Self::BackToList => "Back",
@@ -312,6 +325,21 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         )
         .bind_in(
             KeyScope::View(NyshRoute::Identities.view_scope()),
+            "/",
+            NyshShortcut::StartFilter,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "esc",
+            NyshShortcut::ClearFilter,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "?",
+            NyshShortcut::OpenHelp,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
             "q",
             NyshShortcut::RequestQuit,
         )
@@ -362,6 +390,21 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         // Inspect view
         .bind_in(
             KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "enter",
+            NyshShortcut::AdoptUntrackedKey,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "i",
+            NyshShortcut::AdoptUntrackedKey,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Inspect.view_scope()),
+            "?",
+            NyshShortcut::OpenHelp,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Inspect.view_scope()),
             "esc",
             NyshShortcut::BackToList,
         )
@@ -371,6 +414,11 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
             NyshShortcut::BackToList,
         )
         // Git Repo view
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "?",
+            NyshShortcut::OpenHelp,
+        )
         .bind_in(
             KeyScope::View(NyshRoute::Repo.view_scope()),
             "a",
@@ -636,6 +684,127 @@ impl Component for ConfirmModal {
     }
 }
 
+#[derive(Clone, Debug)]
+struct HelpModalProps {
+    on_close: Callback<()>,
+}
+
+impl Props for HelpModalProps {
+    fn props_eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct HelpModalComponent {
+    on_close: Callback<()>,
+}
+
+impl Component for HelpModalComponent {
+    type Props = HelpModalProps;
+    type Message = ();
+
+    fn create(props: &Self::Props, _ctx: &mut ComponentContext<Self>) -> Self {
+        Self {
+            on_close: props.on_close.clone(),
+        }
+    }
+
+    fn update(&mut self, _msg: Self::Message, _ctx: &mut ComponentContext<Self>) -> ShouldRender {
+        ShouldRender::No
+    }
+
+    fn on_event(
+        &mut self,
+        event: &UiEvent,
+        _phase: EventPhase,
+        _ctx: &mut ComponentContext<Self>,
+    ) -> EventPropagation {
+        if let UiEvent::Key(key) = event {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q' | 'Q') => {
+                    self.on_close.emit(());
+                    return EventPropagation::Stop;
+                }
+                _ => {}
+            }
+        }
+        EventPropagation::Continue
+    }
+
+    fn render(&self, _props: &Self::Props, ctx: &RenderContext<Self>) -> UiNode {
+        let theme = ctx.theme();
+        let row = |keys: &'static str, desc: &'static str| {
+            Row::new()
+                .child_with(
+                    Constraint::Length(14),
+                    TextNode::new(format!(" {keys}")).style(
+                        Style::default()
+                            .fg(theme.palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                )
+                .child_with(
+                    Constraint::Min(1),
+                    TextNode::new(desc).style(Style::default().fg(theme.palette.fg_primary)),
+                )
+        };
+
+        Panel::new()
+            .title_centered("Nysh Quick Guide & Shortcuts")
+            .padding(Padding::symmetric(1, 2))
+            .child(
+                Column::new()
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[n] / [i]", "Create new SSH key or import an existing private key"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[/]", "Filter identities by alias, host, key type, or Git email"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[c] / [t]", "Copy public key to clipboard / test SSH auth (ssh -T)"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[s] / [p]", "Set default identity / edit local Git name & email profile"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[g] / [k]", "Inspect & assign current Git repo / identity-aware git clone"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[v]", "Inspect ~/.ssh/config & adopt untracked keys with [Enter]"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[d]", "Remove Host alias safely (preserves private keys on disk)"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[Ctrl+P/T]", "Open fuzzy Command Palette / toggle & save theme"),
+                    )
+                    .child(Spacer::length(1))
+                    .child_with(
+                        Constraint::Length(1),
+                        TextNode::new(" CLI tip: run `nysh doctor --fix` to auto-fix SSH permissions & config hygiene.")
+                            .style(Style::default().fg(theme.palette.info)),
+                    )
+                    .child(Spacer::length(1))
+                    .child_with(
+                        Constraint::Length(1),
+                        Row::new()
+                            .flex(Flex::Center)
+                            .child(modal_button("Close [Esc/?]", false, self.on_close.clone())),
+                    ),
+            )
+            .into_node()
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 4. Root Nysh TUI Component (`NyshApp`)
 // -----------------------------------------------------------------------------
@@ -819,6 +988,24 @@ pub enum NyshMsg {
     CancelDelete,
     /// Receives [`DeleteIdentity`] completion.
     DeleteFinished(Result<RemovedIdentity, AppError>),
+    /// Opens live search/filter bar on Identities view (`/`).
+    StartFilter,
+    /// Updates live search/filter query text.
+    SetFilterQuery(String),
+    /// Confirms active filter and returns focus to the identities table (`Enter`).
+    CommitFilter,
+    /// Clears active filter query and closes filter bar (`Esc`).
+    ClearFilter,
+    /// Moves selection up among untracked keys in Inspect view.
+    PrevUntrackedKey,
+    /// Moves selection down among untracked keys in Inspect view.
+    NextUntrackedKey,
+    /// Adopts the highlighted untracked SSH key into the Import form (`Enter` / `i`).
+    AdoptUntrackedKey,
+    /// Opens quick help & keyboard shortcuts modal (`?`).
+    OpenHelpModal,
+    /// Closes quick help modal.
+    CloseHelpModal,
     /// Opens focus-trapping quit confirmation modal.
     OpenQuitModal,
     /// Cancels quit confirmation modal.
@@ -849,6 +1036,9 @@ pub struct NyshApp {
     router: Router<NyshRoute>,
     identities: Vec<SshIdentity>,
     selected_index: usize,
+    filter_active: bool,
+    filter_query: String,
+    inspect_untracked_index: usize,
     form: FormState<CreateIdentityInput>,
     import_form: FormState<ImportIdentityInput>,
     clone_form: FormState<CloneRepoInput>,
@@ -864,21 +1054,64 @@ pub struct NyshApp {
     status_message: SharedStr,
     delete_modal: Option<(OverlayId, String)>,
     assign_modal: Option<(OverlayId, RepoAssignmentPlan)>,
+    help_modal: Option<OverlayId>,
     quit_modal: Option<OverlayId>,
     keymap: Keymap<NyshShortcut>,
     status: NyshAppStatus,
 }
 
 impl NyshApp {
-    fn selected_identity(&self) -> Option<&SshIdentity> {
-        self.identities.get(self.selected_index)
+    fn filtered_identities(&self) -> Vec<SshIdentity> {
+        let needle = self.filter_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.identities.clone();
+        }
+        self.identities
+            .iter()
+            .filter(|id| {
+                let profile = self.config.identity_profile(&id.alias);
+                id.alias.to_ascii_lowercase().contains(&needle)
+                    || id.host_name.to_ascii_lowercase().contains(&needle)
+                    || id
+                        .key_type
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || id.key_path.to_ascii_lowercase().contains(&needle)
+                    || profile
+                        .and_then(|p| p.git_name.as_deref())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                    || profile
+                        .and_then(|p| p.git_email.as_deref())
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn selected_identity(&self) -> Option<SshIdentity> {
+        let visible = self.filtered_identities();
+        visible.get(self.selected_index).cloned()
     }
 
     fn clamp_selection(&mut self) {
-        if self.identities.is_empty() {
+        let len = self.filtered_identities().len();
+        if len == 0 {
             self.selected_index = 0;
-        } else if self.selected_index >= self.identities.len() {
-            self.selected_index = self.identities.len() - 1;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    fn clamp_untracked_selection(&mut self) {
+        let len = self
+            .inspection
+            .as_ref()
+            .map_or(0, |r| r.untracked_keys.len());
+        if len == 0 {
+            self.inspect_untracked_index = 0;
+        } else if self.inspect_untracked_index >= len {
+            self.inspect_untracked_index = len - 1;
         }
     }
 
@@ -906,6 +1139,8 @@ impl NyshApp {
         let on_test = ctx.callback(|()| NyshMsg::TestSelected);
         let on_copy = ctx.callback(|()| NyshMsg::CopyPublicKey);
         let on_refresh = ctx.callback(|()| NyshMsg::RefreshList);
+        let on_filter = ctx.callback(|()| NyshMsg::StartFilter);
+        let on_help = ctx.callback(|()| NyshMsg::OpenHelpModal);
         let on_theme = ctx.callback(|()| NyshMsg::ToggleTheme);
         let on_quit = ctx.callback(|()| NyshMsg::OpenQuitModal);
 
@@ -935,6 +1170,18 @@ impl NyshApp {
                     .on_execute(on_copy),
             )
             .with_command(
+                CommandEntry::new("identity.filter", "Filter SSH Identities")
+                    .category("SSH")
+                    .keywords(["search", "filter", "find", "grep"])
+                    .on_execute(on_filter),
+            )
+            .with_command(
+                CommandEntry::new("app.help", "Show Keyboard Shortcuts & Quick Guide")
+                    .category("Help")
+                    .keywords(["help", "shortcuts", "keys", "guide"])
+                    .on_execute(on_help),
+            )
+            .with_command(
                 CommandEntry::new("theme.toggle", "Toggle Theme (Nyverune / Light)")
                     .category("Appearance")
                     .keywords(["dark", "light", "theme", "nyverune"])
@@ -960,6 +1207,10 @@ impl NyshApp {
             NyshShortcut::CopyPublicKey => "identity.copy_pubkey",
             NyshShortcut::TestAuth => TestIdentity::ID,
             NyshShortcut::DeleteSelected => DeleteIdentity::ID,
+            NyshShortcut::StartFilter => "identity.filter",
+            NyshShortcut::ClearFilter => "identity.filter.clear",
+            NyshShortcut::AdoptUntrackedKey => "inspect.adopt",
+            NyshShortcut::OpenHelp => "app.help",
             NyshShortcut::ToggleTheme => "theme.toggle",
             NyshShortcut::SubmitForm => "form.submit",
             NyshShortcut::BackToList => "nav.back",
@@ -1079,6 +1330,28 @@ impl NyshApp {
         self.assign_modal = Some((overlay_id, plan));
     }
 
+    fn open_help_modal(&mut self, ctx: &mut ComponentContext<Self>) {
+        if self.help_modal.is_some() {
+            return;
+        }
+        let on_close = ctx.callback(|()| NyshMsg::CloseHelpModal);
+        let modal = UiNode::Component(ComponentDescriptor::of::<HelpModalComponent>(
+            HelpModalProps { on_close },
+            NodeKey::Explicit(Key::from("help-guide-modal")),
+        ));
+        let config = ModalConfig::new()
+            .trap_focus(true)
+            .auto_focus(true)
+            .close_on_escape(true)
+            .backdrop(true)
+            .clear_background(true)
+            .width(Constraint::Length(78))
+            .height(Constraint::Length(16))
+            .alignment(Alignment::CENTER);
+        let overlay_id = ctx.overlays().open_modal(config, modal);
+        self.help_modal = Some(overlay_id);
+    }
+
     fn open_quit_confirmation(&mut self, ctx: &mut ComponentContext<Self>) {
         let on_confirm = ctx.callback(|()| NyshMsg::Quit);
         let on_cancel = ctx.callback(|()| NyshMsg::CancelQuit);
@@ -1191,6 +1464,20 @@ impl NyshApp {
             AuthStatus::NotTested => theme.palette.fg_muted,
         };
 
+        let host_display = match selected.port {
+            Some(port) => format!("{}:{port}", selected.host_name),
+            None => selected.host_name.clone(),
+        };
+
+        let status_display = match &selected.auth_status {
+            AuthStatus::NotTested => String::from("not tested (press [t] to verify)"),
+            AuthStatus::Authenticated(_) => selected.auth_status.to_string(),
+            AuthStatus::Failed(reason) => {
+                let hint = recovery_hint_for_auth_failure(&selected.alias, reason);
+                format!("{} — {hint}", selected.auth_status)
+            }
+        };
+
         Panel::new()
             .title(title)
             .padding(Padding::new(0, 1, 0, 1))
@@ -1219,10 +1506,7 @@ impl NyshApp {
                         Constraint::Length(1),
                         Self::render_detail_row(
                             "Host alias:",
-                            format!(
-                                "{} -> {} ({})",
-                                selected.alias, selected.host_name, selected.user
-                            ),
+                            format!("{} -> {} ({})", selected.alias, host_display, selected.user),
                             theme.palette.fg_primary,
                             theme,
                         ),
@@ -1247,25 +1531,26 @@ impl NyshApp {
                     )
                     .child_with(
                         Constraint::Length(1),
-                        Self::render_detail_row(
-                            "Status:",
-                            selected.auth_status.to_string(),
-                            status_color,
-                            theme,
-                        ),
+                        Self::render_detail_row("Status:", status_display, status_color, theme),
                     ),
             )
             .into_node()
     }
 
     fn render_identities_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
+        let visible = self.filtered_identities();
         let default_alias = self.config.default_identity().map(ToOwned::to_owned);
+        let key_count_label = if self.filter_query.trim().is_empty() {
+            format!("{} keys", self.identities.len())
+        } else {
+            format!("{}/{} keys", visible.len(), self.identities.len())
+        };
         let header_right = match &default_alias {
-            Some(def) => format!("default: {def} • {} keys", self.identities.len()),
+            Some(def) => format!("default: {def} • {key_count_label}"),
             None if !self.identities.is_empty() => {
-                format!("no default ([s] set) • {} keys", self.identities.len())
+                format!("no default ([s] set) • {key_count_label}")
             }
-            None => format!("{} keys", self.identities.len()),
+            None => key_count_label,
         };
         let right_width = (header_right.len() as u16).max(12);
         let count_text = format!("{header_right:>width$}", width = right_width as usize);
@@ -1285,12 +1570,53 @@ impl NyshApp {
             );
 
         let list_section: UiNode = if self.identities.is_empty() {
-            TextNode::new(format!("No SSH identities in {}", self.config.ssh_config))
-                .style(Style::default().fg(theme.palette.fg_muted))
+            Column::new()
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(
+                        " Welcome to Nysh — no SSH identities found in {}",
+                        self.config.ssh_config
+                    ))
+                    .style(
+                        Style::default()
+                            .fg(theme.palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                )
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new("   [n] Create a new SSH key pair & GitHub alias")
+                        .style(Style::default().fg(theme.palette.fg_primary)),
+                )
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new("   [i] Import an existing SSH private key")
+                        .style(Style::default().fg(theme.palette.fg_primary)),
+                )
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(
+                        "   [v] Inspect ~/.ssh to discover & adopt untracked keys with [Enter]",
+                    )
+                    .style(Style::default().fg(theme.palette.info)),
+                )
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new("   [?] Show full keyboard shortcuts & quick guide")
+                        .style(Style::default().fg(theme.palette.fg_muted)),
+                )
                 .constraint(Constraint::Min(3))
                 .into_node()
+        } else if visible.is_empty() {
+            TextNode::new(format!(
+                " No SSH identities match filter `{}` — press [Esc] to clear",
+                self.filter_query.trim()
+            ))
+            .style(Style::default().fg(theme.palette.warning))
+            .constraint(Constraint::Min(3))
+            .into_node()
         } else {
-            let rows: Rc<[SshIdentity]> = self.identities.clone().into();
+            let rows: Rc<[SshIdentity]> = visible.into();
             let on_select = ctx.callback(NyshMsg::SelectRow);
             let on_activate = ctx.callback(|_| NyshMsg::TestSelected);
             let default_for_col = default_alias.clone();
@@ -1309,7 +1635,10 @@ impl NyshApp {
                 )
                 .column(
                     TableColumn::new("host", "HOSTNAME", Constraint::Length(18))
-                        .accessor(|item: &SshIdentity| SharedStr::from(item.host_name.clone()))
+                        .accessor(|item: &SshIdentity| match item.port {
+                            Some(p) => SharedStr::from(format!("{}:{p}", item.host_name)),
+                            None => SharedStr::from(item.host_name.clone()),
+                        })
                         .sort_by_key(|item: &SshIdentity| item.host_name.clone()),
                 )
                 .column(
@@ -1333,6 +1662,37 @@ impl NyshApp {
         let mut col = Column::new()
             .child_with(Constraint::Length(1), section_header)
             .child(Divider::new());
+
+        if self.filter_active {
+            let filter_input = TextInput::new()
+                .value(&self.filter_query)
+                .placeholder("Filter by alias, host, key type, or Git email...")
+                .on_change(ctx.callback(NyshMsg::SetFilterQuery))
+                .on_submit(ctx.callback(|_: String| NyshMsg::CommitFilter))
+                .key("identities-filter-input");
+            col = col.child_with(
+                Constraint::Length(1),
+                Row::new()
+                    .child_with(
+                        Constraint::Length(9),
+                        TextNode::new(" Filter: ").style(
+                            Style::default()
+                                .fg(theme.palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    )
+                    .child_with(Constraint::Min(10), filter_input),
+            );
+        } else if !self.filter_query.trim().is_empty() {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " Filter active: `{}` ([/] edit • [Esc] clear)",
+                    self.filter_query.trim()
+                ))
+                .style(Style::default().fg(theme.palette.info)),
+            );
+        }
 
         if let Some(banner) = &self.last_clone_banner {
             col = col.child_with(
@@ -1652,7 +2012,7 @@ impl NyshApp {
         col = col.child(Divider::new()).child_with(
             Constraint::Length(1),
             TextNode::new(format!(
-                " Untracked SSH Keys in Directory ({}):",
+                " Untracked SSH Keys in Directory ({}) — [↑/↓] select, [Enter/i] adopt:",
                 report.untracked_keys.len()
             ))
             .style(
@@ -1669,16 +2029,25 @@ impl NyshApp {
                     .style(Style::default().fg(theme.palette.fg_muted)),
             );
         } else {
-            for key in report.untracked_keys.iter().take(5) {
+            for (idx, key) in report.untracked_keys.iter().take(5).enumerate() {
+                let selected = idx == self.inspect_untracked_index;
+                let marker = if selected { "▸" } else { "•" };
+                let style = if selected {
+                    Style::default()
+                        .fg(theme.palette.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.palette.fg_primary)
+                };
                 col = col.child_with(
                     Constraint::Length(1),
                     TextNode::new(format!(
-                        "   • {} [{}] {}",
+                        "   {marker} {} [{}] {}",
                         format_rel_key(&key.key_path),
                         key.key_type,
                         key.fingerprint
                     ))
-                    .style(Style::default().fg(theme.palette.fg_primary)),
+                    .style(style),
                 );
             }
         }
@@ -2005,6 +2374,24 @@ impl NyshApp {
             }
         };
 
+        let available_aliases_line = if self.identities.is_empty() {
+            String::from(" Available identities: (none — create or import an SSH identity first)")
+        } else {
+            let default_id = self.config.default_identity();
+            let labels: Vec<String> = self
+                .identities
+                .iter()
+                .map(|id| {
+                    if default_id == Some(id.alias.as_str()) {
+                        format!("{} ★", id.alias)
+                    } else {
+                        id.alias.clone()
+                    }
+                })
+                .collect();
+            format!(" Available identities: {}", labels.join(", "))
+        };
+
         let mut col = Column::new()
             .child_with(
                 Constraint::Length(1),
@@ -2012,6 +2399,11 @@ impl NyshApp {
                     "Identity-Aware Git Clone (rewrites SSH host & sets local Git authorship)",
                 )
                 .style(Style::default().fg(theme.palette.info)),
+            )
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(available_aliases_line)
+                    .style(Style::default().fg(theme.palette.fg_muted)),
             )
             .child(Divider::new())
             .child_with(field_height("url"), url_field)
@@ -2139,6 +2531,9 @@ impl Component for NyshApp {
             router: Router::new(NyshRoute::Identities),
             identities: props.initial_identities.clone(),
             selected_index: 0,
+            filter_active: false,
+            filter_query: String::new(),
+            inspect_untracked_index: 0,
             form,
             import_form,
             clone_form,
@@ -2151,9 +2546,10 @@ impl Component for NyshApp {
             clone_spinner_tick: 0,
             last_clone_banner: None,
             theme_mode: props.initial_theme,
-            status_message: SharedStr::Static("Ready"),
+            status_message: SharedStr::Static("Ready — press ? for Help, Ctrl+P for Palette"),
             delete_modal: None,
             assign_modal: None,
+            help_modal: None,
             quit_modal: None,
             keymap: build_keymap(),
             status: props.status.clone(),
@@ -2337,6 +2733,8 @@ impl Component for NyshApp {
                     report.untracked_keys.len()
                 );
                 self.inspection = Some(report);
+                self.inspect_untracked_index = 0;
+                self.clamp_untracked_selection();
                 self.status_message = SharedStr::from(msg);
                 ShouldRender::Yes
             }
@@ -2405,9 +2803,10 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::PrevAssignIdentity => {
-                if !self.identities.is_empty() {
+                let len = self.filtered_identities().len();
+                if len > 0 {
                     self.selected_index = if self.selected_index == 0 {
-                        self.identities.len() - 1
+                        len - 1
                     } else {
                         self.selected_index - 1
                     };
@@ -2419,8 +2818,9 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::NextAssignIdentity => {
-                if !self.identities.is_empty() {
-                    self.selected_index = (self.selected_index + 1) % self.identities.len();
+                let len = self.filtered_identities().len();
+                if len > 0 {
+                    self.selected_index = (self.selected_index + 1) % len;
                     if let Some(id) = self.selected_identity() {
                         self.status_message =
                             SharedStr::from(format!("Assign candidate: {}", id.alias));
@@ -2441,7 +2841,7 @@ impl Component for NyshApp {
                 let alias = selected.alias.clone();
                 drop(ctx.dispatch::<AssignRepoIdentity>(
                     AssignRepoIdentityInput {
-                        alias: alias.clone(),
+                        alias: Some(alias.clone()),
                         remote,
                         path: None,
                         no_authorship: false,
@@ -2467,7 +2867,7 @@ impl Component for NyshApp {
                     let alias = plan.identity_alias.clone();
                     drop(ctx.dispatch::<AssignRepoIdentity>(
                         AssignRepoIdentityInput {
-                            alias: plan.identity_alias,
+                            alias: Some(plan.identity_alias),
                             remote: plan.remote_name,
                             path: Some(plan.repo_root),
                             no_authorship: false,
@@ -2679,7 +3079,7 @@ impl Component for NyshApp {
                 };
                 let alias = selected.alias.clone();
                 let (default_name, default_email) =
-                    resolve_identity_authorship(selected, &self.config, None, None);
+                    resolve_identity_authorship(&selected, &self.config, None, None);
                 let initial = ConfigureIdentityProfileInput {
                     alias: alias.clone(),
                     git_name: default_name.or_else(|| Some(String::new())),
@@ -2922,6 +3322,113 @@ impl Component for NyshApp {
                 self.status_message = SharedStr::from(format!("Remove failed: {err}"));
                 ShouldRender::Yes
             }
+            NyshMsg::StartFilter => {
+                self.filter_active = true;
+                self.status_message =
+                    SharedStr::Static("Filter identities — Enter to apply, Esc to clear");
+                ShouldRender::Yes
+            }
+            NyshMsg::SetFilterQuery(query) => {
+                self.filter_query = query;
+                self.selected_index = 0;
+                self.clamp_selection();
+                ShouldRender::Yes
+            }
+            NyshMsg::CommitFilter => {
+                self.filter_active = false;
+                self.clamp_selection();
+                let count = self.filtered_identities().len();
+                self.status_message = if self.filter_query.trim().is_empty() {
+                    SharedStr::Static("Cleared filter")
+                } else {
+                    SharedStr::from(format!(
+                        "Showing {count} matching identit{}",
+                        if count == 1 { "y" } else { "ies" }
+                    ))
+                };
+                ShouldRender::Yes
+            }
+            NyshMsg::ClearFilter => {
+                if !self.filter_active && self.filter_query.is_empty() {
+                    return ShouldRender::No;
+                }
+                self.filter_active = false;
+                self.filter_query.clear();
+                self.clamp_selection();
+                self.status_message = SharedStr::Static("Filter cleared");
+                ShouldRender::Yes
+            }
+            NyshMsg::PrevUntrackedKey => {
+                let len = self
+                    .inspection
+                    .as_ref()
+                    .map_or(0, |r| r.untracked_keys.len());
+                if len > 0 {
+                    self.inspect_untracked_index = if self.inspect_untracked_index == 0 {
+                        len - 1
+                    } else {
+                        self.inspect_untracked_index - 1
+                    };
+                    ShouldRender::Yes
+                } else {
+                    ShouldRender::No
+                }
+            }
+            NyshMsg::NextUntrackedKey => {
+                let len = self
+                    .inspection
+                    .as_ref()
+                    .map_or(0, |r| r.untracked_keys.len());
+                if len > 0 {
+                    self.inspect_untracked_index = (self.inspect_untracked_index + 1) % len;
+                    ShouldRender::Yes
+                } else {
+                    ShouldRender::No
+                }
+            }
+            NyshMsg::AdoptUntrackedKey => {
+                let key = self
+                    .inspection
+                    .as_ref()
+                    .and_then(|r| r.untracked_keys.get(self.inspect_untracked_index))
+                    .cloned();
+                let Some(key) = key else {
+                    self.status_message =
+                        SharedStr::Static("No untracked SSH keys available to adopt");
+                    return ShouldRender::Yes;
+                };
+                let suggested = suggest_alias_from_key_path(&key.key_path);
+                self.import_form.reset();
+                self.import_form.set_field(
+                    "alias",
+                    |v| &v.alias,
+                    |v| &mut v.alias,
+                    suggested.clone(),
+                );
+                self.import_form.set_field(
+                    "key_path",
+                    |v| &v.key_path,
+                    |v| &mut v.key_path,
+                    key.key_path.clone(),
+                );
+                let _ = self.router.push(NyshRoute::Import);
+                self.status.route.set(*self.router.current());
+                self.status_message = SharedStr::from(format!(
+                    "Adopting `{}` as `{suggested}` (Ctrl+S to import)",
+                    key.key_path
+                ));
+                ShouldRender::Yes
+            }
+            NyshMsg::OpenHelpModal => {
+                self.open_help_modal(ctx);
+                ShouldRender::Yes
+            }
+            NyshMsg::CloseHelpModal => {
+                if let Some(overlay_id) = self.help_modal.take() {
+                    ctx.overlays().close(overlay_id);
+                }
+                ShouldRender::Yes
+            }
             NyshMsg::OpenQuitModal => {
                 self.open_quit_confirmation(ctx);
                 ShouldRender::Yes
@@ -2987,14 +3494,18 @@ impl Component for NyshApp {
         };
 
         let hints: Vec<KeyHint> = match active_route {
+            NyshRoute::Identities if self.filter_active => vec![
+                KeyHint::new("[Enter]", "Apply Filter"),
+                KeyHint::new("[Esc]", "Clear"),
+            ],
             NyshRoute::Identities => vec![
                 KeyHint::new("[n]", "New"),
                 KeyHint::new("[i]", "Import"),
+                KeyHint::new("[/]", "Filter"),
                 KeyHint::new("[g]", "Repo"),
                 KeyHint::new("[k]", "Clone"),
-                KeyHint::new("[p]", "Profile"),
                 KeyHint::new("[c]", "Copy"),
-                KeyHint::new("[d]", "Del"),
+                KeyHint::new("[?]", "Help"),
                 KeyHint::new("[q]", "Quit"),
             ],
             NyshRoute::Create | NyshRoute::Import | NyshRoute::Profile => vec![
@@ -3013,9 +3524,10 @@ impl Component for NyshApp {
                 KeyHint::new("[Esc]", "Cancel"),
             ],
             NyshRoute::Inspect => vec![
+                KeyHint::new("[↑/↓]", "Key"),
+                KeyHint::new("[Enter/i]", "Adopt"),
+                KeyHint::new("[?]", "Help"),
                 KeyHint::new("[Esc/q]", "Back"),
-                KeyHint::new("[Ctrl+P]", "Palette"),
-                KeyHint::new("[Ctrl+T]", "Theme"),
             ],
             NyshRoute::Repo => vec![
                 KeyHint::new("[a]", "Assign"),
@@ -3272,14 +3784,45 @@ impl NyshTuiDriver {
                     NyshShortcut::NextAssignIdentity => NyshMsg::NextAssignIdentity,
                     NyshShortcut::DiagnoseRepoAuth => NyshMsg::DiagnoseRepoWithAuth,
                     NyshShortcut::RefreshRepo => NyshMsg::RefreshRepo,
+                    NyshShortcut::StartFilter => NyshMsg::StartFilter,
+                    NyshShortcut::ClearFilter => NyshMsg::ClearFilter,
+                    NyshShortcut::AdoptUntrackedKey => NyshMsg::AdoptUntrackedKey,
+                    NyshShortcut::OpenHelp => NyshMsg::OpenHelpModal,
                     NyshShortcut::ToggleTheme => NyshMsg::ToggleTheme,
                     NyshShortcut::SubmitForm => NyshMsg::SubmitActiveForm,
                     NyshShortcut::BackToList => NyshMsg::BackToList,
                     NyshShortcut::RequestQuit => NyshMsg::OpenQuitModal,
                     NyshShortcut::ForceQuit => NyshMsg::Quit,
                 };
+                let is_start_filter = matches!(msg, NyshMsg::StartFilter);
                 self.send_msg(msg);
+                if is_start_filter {
+                    for _ in 0..4 {
+                        if nyrui::core::events::is_editing_text(
+                            &self.runtime.arena,
+                            self.runtime.active_focus(),
+                        ) {
+                            break;
+                        }
+                        let _ = self.runtime.focus_next();
+                        self.runtime.flush();
+                    }
+                }
                 return;
+            }
+
+            if active_route == NyshRoute::Inspect {
+                match key_ev.code {
+                    KeyCode::Up => {
+                        self.send_msg(NyshMsg::PrevUntrackedKey);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        self.send_msg(NyshMsg::NextUntrackedKey);
+                        return;
+                    }
+                    _ => {}
+                }
             }
 
             if matches!(
