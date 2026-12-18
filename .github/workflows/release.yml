@@ -58,7 +58,7 @@ jobs:
 
       - name: Build release binary
         working-directory: ./nysh
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -69,8 +69,8 @@ jobs:
           NAME="nysh-${TAG}-${{ matrix.target }}"
           mkdir -p stage dist
           cp "nysh/target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
-          cp README.md LICENSE stage/
-          tar -czf "dist/${NAME}.tar.gz" -C stage "${{ matrix.bin }}" README.md LICENSE
+          cp README.md CHANGELOG.md LICENSE stage/
+          tar -czf "dist/${NAME}.tar.gz" -C stage "${{ matrix.bin }}" README.md CHANGELOG.md LICENSE
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -80,7 +80,7 @@ jobs:
           $name = "nysh-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
           Copy-Item "nysh\target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\${{ matrix.bin }}"
-          Copy-Item README.md, LICENSE stage\
+          Copy-Item README.md, CHANGELOG.md, LICENSE stage\
           Compress-Archive -Path stage\* -DestinationPath "dist\$name.zip" -Force
 
       - name: Upload release artifact
