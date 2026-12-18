@@ -2,13 +2,16 @@
 //! cloning, local Git authorship configuration, and repository/SSH diagnostics for **Nysh**.
 
 use crate::config::AppConfig;
-use crate::domain::{AuthStatus, SshIdentity, SshService};
+use crate::domain::{AuthStatus, SshIdentity, SshService, recovery_hint_for_auth_failure};
 use nyrui::prelude::*;
 use serde::Serialize;
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Protocol classification for a Git remote URL.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
@@ -539,6 +542,121 @@ impl CliOutput for CloneRepoResult {
     }
 }
 
+/// Snapshot of an in-flight `git clone --progress` operation for live TUI feedback.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CloneProgressSnapshot {
+    /// Whether a `git clone` command is currently running.
+    pub in_progress: bool,
+    /// Target repository URL or destination label.
+    pub target: String,
+    /// Latest progress line emitted by `git clone --progress`.
+    pub latest_line: String,
+    /// Recent progress lines (up to 6) for live display.
+    pub recent_lines: Vec<String>,
+    /// Monotonic revision incremented on every state change.
+    pub revision: u64,
+}
+
+/// Thread-safe progress & cancellation tracker registered in [`AppContext`] for `git clone`.
+#[derive(Clone, Debug, Default)]
+pub struct CloneProgressTracker {
+    state: Arc<Mutex<CloneProgressSnapshot>>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl CloneProgressTracker {
+    /// Creates an idle [`CloneProgressTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attempts to start tracking a new clone operation. Returns `false` if one is already running.
+    #[must_use]
+    pub fn try_start(&self, target: impl Into<String>) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        if guard.in_progress {
+            return false;
+        }
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        guard.in_progress = true;
+        guard.target = target.into();
+        let init = String::from("Starting git clone...");
+        guard.latest_line = init.clone();
+        guard.recent_lines.clear();
+        guard.recent_lines.push(init);
+        guard.revision = guard.revision.wrapping_add(1);
+        true
+    }
+
+    /// Records a new progress line emitted by `git clone --progress`.
+    pub fn push_line(&self, raw: &str) {
+        let line = raw.trim();
+        if line.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.latest_line = line.to_string();
+            let same_stage = guard
+                .recent_lines
+                .last()
+                .and_then(|prev| prev.split_once(':').map(|(p, _)| p))
+                .zip(line.split_once(':').map(|(c, _)| c))
+                .is_some_and(|(p, c)| p == c);
+            if same_stage {
+                if let Some(last) = guard.recent_lines.last_mut() {
+                    *last = line.to_string();
+                }
+            } else {
+                guard.recent_lines.push(line.to_string());
+                if guard.recent_lines.len() > 6 {
+                    let overflow = guard.recent_lines.len() - 6;
+                    guard.recent_lines.drain(0..overflow);
+                }
+            }
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+    }
+
+    /// Marks the active clone operation as finished.
+    pub fn finish(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_progress = false;
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+    }
+
+    /// Requests cancellation of any active `git clone` child process.
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    /// Returns a cloned snapshot of the current clone progress state.
+    #[must_use]
+    pub fn snapshot(&self) -> CloneProgressSnapshot {
+        self.state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+struct CloneFinishGuard<'a>(&'a CloneProgressTracker);
+
+impl Drop for CloneFinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// Filesystem and `git` CLI service registered in [`AppContext`].
 #[derive(Clone, Debug, Default)]
 pub struct GitService {
@@ -800,16 +918,31 @@ impl GitService {
                             .find(|h| h.alias == *matched_alias)
                             && let Some(issue) = &health.issue
                         {
+                            let hint = if !health.private_key_exists {
+                                format!(
+                                    "Restore the key at `{}` or register a valid key with `nysh import --alias {matched_alias} --key-path <path>`.",
+                                    health.key_path
+                                )
+                            } else if !health.permissions_safe {
+                                format!(
+                                    "Fix private key permissions with `chmod 600 {}`.",
+                                    health.key_path
+                                )
+                            } else if !health.public_key_exists {
+                                format!(
+                                    "Regenerate the `.pub` file with `ssh-keygen -y -f {} > {}.pub`.",
+                                    health.key_path, health.key_path
+                                )
+                            } else {
+                                format!("Inspect `{}` or run `nysh inspect`.", health.key_path)
+                            };
                             diagnostics.push(RepoDiagnostic {
                                 severity: DiagnosticSeverity::Error,
                                 code: String::from("ssh.key_health"),
                                 message: format!(
                                     "Identity `{matched_alias}` has a key health issue: {issue}."
                                 ),
-                                suggestion: Some(format!(
-                                    "Inspect `{}` or run `nysh inspect`.",
-                                    health.key_path
-                                )),
+                                suggestion: Some(hint),
                             });
                         }
 
@@ -853,21 +986,17 @@ impl GitService {
                                             });
                                         }
                                         AuthStatus::Failed(reason) => {
-                                            let hint = if reason
-                                                .to_ascii_lowercase()
-                                                .contains("permission denied")
-                                            {
-                                                "Copy the public key (`nysh` -> `c`) and add it to your GitHub/GitLab SSH keys."
-                                            } else {
-                                                "Check network connectivity and `~/.ssh/config` HostName/IdentityFile."
-                                            };
+                                            let hint = recovery_hint_for_auth_failure(
+                                                matched_alias,
+                                                reason,
+                                            );
                                             diagnostics.push(RepoDiagnostic {
                                                 severity: DiagnosticSeverity::Error,
                                                 code: String::from("ssh.auth_failed"),
                                                 message: format!(
                                                     "SSH authentication failed for `{matched_alias}`: {reason}"
                                                 ),
-                                                suggestion: Some(hint.to_string()),
+                                                suggestion: Some(hint),
                                             });
                                         }
                                         AuthStatus::NotTested => {}
@@ -926,6 +1055,57 @@ impl GitService {
                         }
                     }
                 }
+            }
+        }
+
+        // Check if `core.sshCommand` is overriding SSH identity selection
+        let local_ssh_cmd = self.read_git_config(&repo_root, true, "core.sshCommand");
+        let effective_ssh_cmd = self.read_git_config(&repo_root, false, "core.sshCommand");
+        if let Some(ssh_cmd) = local_ssh_cmd.as_deref().or(effective_ssh_cmd.as_deref()) {
+            let scope = if local_ssh_cmd.is_some() {
+                "local"
+            } else {
+                "global"
+            };
+            let unset_flag = if local_ssh_cmd.is_some() {
+                "--local"
+            } else {
+                "--global"
+            };
+            diagnostics.push(RepoDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: String::from("git.ssh_command_override"),
+                message: format!(
+                    "Git {scope} `core.sshCommand` is set (`{ssh_cmd}`); it may override `~/.ssh/config` identity selection."
+                ),
+                suggestion: Some(format!(
+                    "Remove the override with `git config {unset_flag} --unset core.sshCommand` if unexpected."
+                )),
+            });
+        }
+
+        // Check if primary remote has a separate push URL that diverges from fetch URL
+        if let Some(primary) = primary_remote
+            .as_deref()
+            .and_then(|name| remotes.iter().find(|r| r.name == name))
+            && let Ok(push_out) =
+                self.run_git_capture(&repo_root, &["remote", "get-url", "--push", &primary.name])
+            && push_out.status.success()
+        {
+            let push_url = String::from_utf8_lossy(&push_out.stdout).trim().to_string();
+            if !push_url.is_empty() && push_url != primary.url {
+                diagnostics.push(RepoDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: String::from("remote.pushurl_mismatch"),
+                    message: format!(
+                        "Remote `{}` push URL (`{push_url}`) differs from fetch URL (`{}`).",
+                        primary.name, primary.url
+                    ),
+                    suggestion: Some(format!(
+                        "Align push and fetch URLs with `git remote set-url --push {} {}`.",
+                        primary.name, primary.url
+                    )),
+                });
             }
         }
 
@@ -1074,6 +1254,43 @@ impl GitService {
         ssh: &SshService,
         config: &AppConfig,
     ) -> Result<CloneRepoResult, AppError> {
+        self.clone_repo_with_tracker(
+            url,
+            identity,
+            destination,
+            explicit_git_name,
+            explicit_git_email,
+            ssh,
+            config,
+            None,
+        )
+    }
+
+    /// Like [`GitService::clone_repo`], streaming live `git clone --progress` updates into
+    /// `tracker` and supporting cooperative child-process cancellation on exit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_repo_with_tracker(
+        &self,
+        url: &str,
+        identity: Option<&str>,
+        destination: Option<&Path>,
+        explicit_git_name: Option<&str>,
+        explicit_git_email: Option<&str>,
+        ssh: &SshService,
+        config: &AppConfig,
+        tracker: Option<&CloneProgressTracker>,
+    ) -> Result<CloneRepoResult, AppError> {
+        let _finish_guard = if let Some(t) = tracker {
+            if !t.try_start(url.trim()) {
+                return Err(AppError::conflict(
+                    "a git clone is already in progress; wait for it to finish",
+                ));
+            }
+            Some(CloneFinishGuard(t))
+        } else {
+            None
+        };
+
         let identities = ssh.list(None)?;
 
         let (resolved_alias, used_default_identity) = match identity
@@ -1130,27 +1347,101 @@ impl GitService {
             )));
         }
 
+        if let Some(t) = tracker {
+            t.push_line(&format!("Cloning {cloned_url}..."));
+        }
+
         let mut cmd = Command::new("git");
         for (key, value) in &self.extra_git_config {
             cmd.arg("-c").arg(format!("{key}={value}"));
         }
         cmd.current_dir(&base_dir)
             .env("GIT_SSH_COMMAND", build_git_ssh_command(ssh.config_path()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .arg("clone")
+            .arg("--progress")
             .arg(&cloned_url)
             .arg(&dest_path);
 
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|err| AppError::external(format!("failed to invoke git clone: {err}")))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_pipe = child.stderr.take();
+        let tracker_clone = tracker.cloned();
+        let reader_handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let mut buf = [0u8; 512];
+                let mut current = Vec::new();
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for &byte in &buf[..n] {
+                        if byte == b'\r' || byte == b'\n' {
+                            if !current.is_empty() {
+                                let line = String::from_utf8_lossy(&current).trim().to_string();
+                                if !line.is_empty() {
+                                    if let Some(t) = &tracker_clone {
+                                        t.push_line(&line);
+                                    }
+                                    captured.push(line);
+                                }
+                                current.clear();
+                            }
+                        } else {
+                            current.push(byte);
+                        }
+                    }
+                }
+                if !current.is_empty() {
+                    let line = String::from_utf8_lossy(&current).trim().to_string();
+                    if !line.is_empty() {
+                        if let Some(t) = &tracker_clone {
+                            t.push_line(&line);
+                        }
+                        captured.push(line);
+                    }
+                }
+            }
+            captured
+        });
+
+        let status = loop {
+            if tracker.is_some_and(CloneProgressTracker::is_cancelled) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::external("git clone cancelled"));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(AppError::external(format!(
+                        "failed while waiting for git clone: {err}"
+                    )));
+                }
+            }
+        };
+
+        let captured_lines = reader_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let detail = captured_lines.join(" | ");
             return Err(AppError::external(format!(
-                "git clone failed ({}): {}",
-                output.status,
-                stderr.trim()
+                "git clone failed ({status}): {}",
+                detail.trim()
             )));
+        }
+
+        if let Some(t) = tracker {
+            t.push_line("Configuring local Git user.name & user.email...");
         }
 
         let (configured_git_name, configured_git_email) =
