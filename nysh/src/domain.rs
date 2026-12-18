@@ -1,8 +1,10 @@
 //! Real SSH identity domain model, `~/.ssh/config` repository, key generation,
 //! fingerprint inspection, and structured [`CliOutput`] formatters for **Nysh**.
 
+use crate::config::AppConfig;
 use nyrui::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -312,6 +314,43 @@ impl CliOutput for RemovedIdentity {
     }
 }
 
+/// Output returned by `pubkey` when displaying or copying an identity's SSH public key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PublicKeyInfo {
+    /// SSH host alias.
+    pub alias: String,
+    /// Detected OpenSSH key algorithm.
+    pub key_type: Algorithm,
+    /// Configured `IdentityFile` path.
+    pub key_path: String,
+    /// Public key `.pub` file path on disk.
+    pub public_key_path: String,
+    /// Key fingerprint returned by `ssh-keygen -lf`.
+    pub fingerprint: String,
+    /// Raw single-line OpenSSH public key content.
+    pub public_key: String,
+    /// Whether the public key was copied to the system clipboard.
+    pub copied: bool,
+}
+
+impl CliOutput for PublicKeyInfo {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(writer, "Alias:\t\t{}", self.alias)?;
+        writeln!(writer, "Key Type:\t{}", self.key_type)?;
+        writeln!(writer, "Fingerprint:\t{}", self.fingerprint)?;
+        writeln!(writer, "Public Key:\t{}", self.public_key_path)?;
+        if self.copied {
+            writeln!(writer, "Clipboard:\tcopied")?;
+        }
+        writeln!(writer)?;
+        writeln!(writer, "{}", self.public_key)
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        writeln!(writer, "{}", self.public_key)
+    }
+}
+
 /// Output returned by `test_identity` after running an SSH connectivity check.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AuthCheckResult {
@@ -508,6 +547,26 @@ impl SshService {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(default_ssh_dir);
+        Self {
+            ssh_dir,
+            config_path,
+        }
+    }
+
+    /// Creates an [`SshService`] from an [`AppConfig`], honoring `ssh_config`,
+    /// `NYSH_SSH_CONFIG`, and custom `ssh.default_directory` settings.
+    #[must_use]
+    pub fn from_app_config(config: &AppConfig) -> Self {
+        let config_path = config.resolved_ssh_config_path();
+        let custom_dir = config.ssh.default_directory.trim();
+        let ssh_dir = if !custom_dir.is_empty() && custom_dir != "~/.ssh" {
+            config.resolved_ssh_dir()
+        } else {
+            config_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_ssh_dir)
+        };
         Self {
             ssh_dir,
             config_path,
@@ -829,6 +888,44 @@ impl SshService {
         Ok(RemovedIdentity {
             alias: target.alias,
             preserved_key_path: target.key_path,
+        })
+    }
+
+    /// Loads the public key metadata for a configured `alias`.
+    pub fn public_key(&self, alias: &str) -> Result<PublicKeyInfo, AppError> {
+        let identities = self.list(None)?;
+        let Some(identity) = identities.into_iter().find(|item| item.alias == alias) else {
+            return Err(AppError::not_found(format!(
+                "SSH host alias `{alias}` not found in {}",
+                self.config_path.display()
+            )));
+        };
+
+        if identity.key_path.trim().is_empty() {
+            return Err(AppError::not_found(format!(
+                "SSH host alias `{alias}` has no IdentityFile configured"
+            )));
+        }
+
+        let expanded = expand_identity_path(&identity.key_path, &self.ssh_dir);
+        let pub_path = PathBuf::from(format!("{}.pub", expanded.display()));
+        if identity.public_key.trim().is_empty() {
+            return Err(AppError::not_found(format!(
+                "public key not found at `{}` (regenerate with `ssh-keygen -y -f {} > {}`)",
+                pub_path.display(),
+                expanded.display(),
+                pub_path.display()
+            )));
+        }
+
+        Ok(PublicKeyInfo {
+            alias: identity.alias,
+            key_type: identity.key_type,
+            key_path: identity.key_path,
+            public_key_path: pub_path.display().to_string(),
+            fingerprint: identity.fingerprint,
+            public_key: identity.public_key,
+            copied: false,
         })
     }
 
@@ -1174,6 +1271,121 @@ fn ensure_ssh_dir(path: &Path) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Returns any non-wildcard `Host` aliases that appear more than once in an OpenSSH config file.
+///
+/// OpenSSH uses the first matching `Host` entry and silently ignores later blocks, which is a
+/// common cause of unexpected key selection.
+#[must_use]
+pub fn find_duplicate_host_aliases(content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut duplicates = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((keyword, value)) = split_ssh_directive(line)
+            && keyword.eq_ignore_ascii_case("host")
+            && !is_wildcard_host(value)
+        {
+            let alias = value.trim().to_string();
+            if !seen.insert(alias.clone()) && !duplicates.contains(&alias) {
+                duplicates.push(alias);
+            }
+        }
+    }
+    duplicates
+}
+
+/// Checks whether an SSH directory has safe Unix permissions (`0700` / no group or other bits).
+/// Returns an issue message when permissions are too permissive, or `None` when safe or absent.
+#[must_use]
+pub fn check_ssh_dir_permissions(ssh_dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(ssh_dir).ok()?;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Some(format!(
+                "SSH directory `{}` has permissive mode {:04o} (expected 0700)",
+                ssh_dir.display(),
+                mode
+            ));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ssh_dir;
+        None
+    }
+}
+
+/// Checks whether an OpenSSH config file has safe Unix permissions (not group- or world-writable).
+/// Returns an issue message when permissions are unsafe, or `None` when safe or absent.
+#[must_use]
+pub fn check_ssh_config_permissions(config_path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(config_path).ok()?;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o022) != 0 {
+            return Some(format!(
+                "SSH config `{}` is group/world-writable (mode {:04o}; OpenSSH rejects writable configs)",
+                config_path.display(),
+                mode
+            ));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_path;
+        None
+    }
+}
+
+/// Returns actionable recovery guidance for a failed SSH authentication diagnostic reason.
+#[must_use]
+pub fn recovery_hint_for_auth_failure(alias: &str, reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("permission denied") {
+        format!(
+            "Copy the public key (`nysh pubkey {alias} --copy`) and add it to your Git host SSH keys (e.g. https://github.com/settings/keys), then re-test with `nysh test {alias}`."
+        )
+    } else if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+    {
+        String::from(
+            "Verify the remote host fingerprint and refresh `~/.ssh/known_hosts` (e.g. `ssh-keygen -R <hostname>` then reconnect).",
+        )
+    } else if lower.contains("bad owner or permissions") {
+        String::from(
+            "Fix SSH config permissions with `chmod 700 ~/.ssh && chmod 600 ~/.ssh/config`.",
+        )
+    } else if lower.contains("unprotected private key") || lower.contains("too open") {
+        format!(
+            "Restrict private key permissions with `chmod 600 <key_path>` (check path via `nysh inspect`) and retry `nysh test {alias}`."
+        )
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+    {
+        format!(
+            "Check your network/DNS and verify `HostName` for `{alias}` in `~/.ssh/config` (`nysh inspect`)."
+        )
+    } else if lower.contains("timed out") || lower.contains("connection refused") {
+        String::from(
+            "Port 22 may be blocked by a firewall/proxy. For GitHub, try `HostName ssh.github.com` with `Port 443` in `~/.ssh/config`.",
+        )
+    } else {
+        format!(
+            "Run `ssh -vvv -T {alias}` for verbose handshake details and verify `~/.ssh/config` via `nysh inspect`."
+        )
+    }
 }
 
 /// Classifies `ssh -T` output into [`AuthStatus`] (GitHub returns exit code 1 even on
