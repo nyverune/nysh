@@ -2,6 +2,7 @@
 //! fingerprint inspection, and structured [`CliOutput`] formatters for **Nysh**.
 
 use crate::config::AppConfig;
+use crate::fingerprint::openssh_sha256_fingerprint;
 use nyrui::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -114,6 +115,9 @@ pub struct SshIdentity {
     pub host_name: String,
     /// Configured SSH `User` (defaults to `"git"` when omitted).
     pub user: String,
+    /// Optional custom SSH `Port` (e.g. `443` for `ssh.github.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// Public key content loaded from `<IdentityFile>.pub`, if present.
     pub public_key: String,
     /// Key fingerprint returned by `ssh-keygen -lf`, or a diagnostic note.
@@ -246,11 +250,23 @@ impl CliOutput for IdentityProfileInfo {
 impl CliOutput for SshIdentity {
     fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
         writeln!(writer, "ALIAS\tHOSTNAME\tTYPE\tPATH\tSTATUS")?;
+        let host_display = match self.port {
+            Some(port) => format!("{}:{port}", self.host_name),
+            None => self.host_name.clone(),
+        };
         writeln!(
             writer,
             "{}\t{}\t{}\t{}\t{}",
-            self.alias, self.host_name, self.key_type, self.key_path, self.auth_status
-        )
+            self.alias, host_display, self.key_type, self.key_path, self.auth_status
+        )?;
+        if !self.public_key.is_empty() && matches!(self.auth_status, AuthStatus::NotTested) {
+            writeln!(
+                writer,
+                "\nNext:\tCopy key with `nysh pubkey {} --copy`, add it to your Git host, then run `nysh test {}`.",
+                self.alias, self.alias
+            )?;
+        }
+        Ok(())
     }
 
     fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
@@ -271,12 +287,28 @@ pub struct IdentityList {
 
 impl CliOutput for IdentityList {
     fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        if self.identities.is_empty() {
+            writeln!(writer, "No SSH identities configured yet.")?;
+            writeln!(
+                writer,
+                "Hint:\tCreate one with `nysh create --alias github-personal --email you@example.com`"
+            )?;
+            writeln!(
+                writer,
+                "\tor import an existing key with `nysh import --alias github-personal --key-path ~/.ssh/id_ed25519`."
+            )?;
+            return Ok(());
+        }
         writeln!(writer, "ALIAS\tHOSTNAME\tTYPE\tKEY_PATH\tFINGERPRINT")?;
         for item in &self.identities {
+            let host_display = match item.port {
+                Some(port) => format!("{}:{port}", item.host_name),
+                None => item.host_name.clone(),
+            };
             writeln!(
                 writer,
                 "{}\t{}\t{}\t{}\t{}",
-                item.alias, item.host_name, item.key_type, item.key_path, item.fingerprint
+                item.alias, host_display, item.key_type, item.key_path, item.fingerprint
             )?;
         }
         Ok(())
@@ -363,7 +395,15 @@ pub struct AuthCheckResult {
 impl CliOutput for AuthCheckResult {
     fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
         writeln!(writer, "ALIAS\tSTATUS")?;
-        writeln!(writer, "{}\t{}", self.alias, self.status)
+        writeln!(writer, "{}\t{}", self.alias, self.status)?;
+        if let AuthStatus::Failed(reason) = &self.status {
+            writeln!(
+                writer,
+                "\nHint:\t{}",
+                recovery_hint_for_auth_failure(&self.alias, reason)
+            )?;
+        }
+        Ok(())
     }
 
     fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
@@ -382,6 +422,10 @@ pub struct ImportIdentityRequest {
     pub host_name: String,
     /// SSH `User` (defaults to `"git"`).
     pub user: String,
+    /// Optional custom SSH `Port` (e.g. `443` for `ssh.github.com`).
+    pub port: Option<u16>,
+    /// When `true`, automatically tighten overly open private key permissions to `0600` on Unix.
+    pub fix_permissions: bool,
 }
 
 /// Health diagnostic summary for a single configured [`SshIdentity`].
@@ -498,6 +542,8 @@ pub struct CreateIdentityRequest {
     pub host_name: String,
     /// SSH `User` (defaults to `"git"`).
     pub user: String,
+    /// Optional custom SSH `Port` (e.g. `443` for `ssh.github.com`).
+    pub port: Option<u16>,
     /// Comment / email embedded in the generated SSH key.
     pub email: String,
     /// Key algorithm (`ed25519` recommended).
@@ -679,6 +725,7 @@ impl SshService {
             &req.alias,
             &req.host_name,
             &req.user,
+            req.port,
             key_path_str,
         );
 
@@ -688,12 +735,14 @@ impl SshService {
                 self.config_path.display()
             ))
         })?;
+        restrict_file_permissions_0600(&self.config_path);
 
         let user = normalized_user(&req.user);
         Ok(build_ssh_identity(
             &req.alias,
             &req.host_name,
             user,
+            req.port,
             key_path_str,
             true,
             &self.ssh_dir,
@@ -750,11 +799,20 @@ impl SshService {
         }
 
         if !has_safe_private_key_permissions(&metadata) {
-            return Err(AppError::permission_denied(format!(
-                "private key `{}` has overly open permissions; run `chmod 600 {}` before importing",
-                resolved.display(),
-                resolved.display()
-            )));
+            if req.fix_permissions {
+                fix_private_key_permissions(&resolved).map_err(|err| {
+                    AppError::external(format!(
+                        "failed to tighten permissions on `{}`: {err}",
+                        resolved.display()
+                    ))
+                })?;
+            } else {
+                return Err(AppError::permission_denied(format!(
+                    "private key `{}` has overly open permissions; run `chmod 600 {}` or re-run with `--fix-permissions`",
+                    resolved.display(),
+                    resolved.display()
+                )));
+            }
         }
 
         let stored_path = req.key_path.trim();
@@ -764,6 +822,7 @@ impl SshService {
             &req.alias,
             &req.host_name,
             &req.user,
+            req.port,
             stored_path,
         );
 
@@ -773,12 +832,14 @@ impl SshService {
                 self.config_path.display()
             ))
         })?;
+        restrict_file_permissions_0600(&self.config_path);
 
         let user = normalized_user(&req.user);
         Ok(build_ssh_identity(
             &req.alias,
             &req.host_name,
             user,
+            req.port,
             stored_path,
             true,
             &self.ssh_dir,
@@ -871,9 +932,11 @@ impl SshService {
         })?;
 
         let identities = parse_ssh_config(&content, &self.ssh_dir);
-        let Some(target) = identities.into_iter().find(|item| item.alias == alias) else {
-            return Err(AppError::not_found(format!(
-                "SSH host alias `{alias}` not found"
+        let Some(target) = identities.iter().find(|item| item.alias == alias).cloned() else {
+            return Err(AppError::not_found(format_missing_alias_error(
+                alias,
+                &self.config_path,
+                &identities,
             )));
         };
 
@@ -894,10 +957,11 @@ impl SshService {
     /// Loads the public key metadata for a configured `alias`.
     pub fn public_key(&self, alias: &str) -> Result<PublicKeyInfo, AppError> {
         let identities = self.list(None)?;
-        let Some(identity) = identities.into_iter().find(|item| item.alias == alias) else {
-            return Err(AppError::not_found(format!(
-                "SSH host alias `{alias}` not found in {}",
-                self.config_path.display()
+        let Some(identity) = identities.iter().find(|item| item.alias == alias).cloned() else {
+            return Err(AppError::not_found(format_missing_alias_error(
+                alias,
+                &self.config_path,
+                &identities,
             )));
         };
 
@@ -933,8 +997,10 @@ impl SshService {
     pub fn test_auth(&self, alias: &str) -> Result<AuthCheckResult, AppError> {
         let identities = self.list(None)?;
         if !identities.iter().any(|item| item.alias == alias) {
-            return Err(AppError::not_found(format!(
-                "SSH host alias `{alias}` not found"
+            return Err(AppError::not_found(format_missing_alias_error(
+                alias,
+                &self.config_path,
+                &identities,
             )));
         }
 
@@ -991,6 +1057,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
     let mut host = String::new();
     let mut host_name = String::new();
     let mut user = String::new();
+    let mut port: Option<u16> = None;
     let mut identity_file = String::new();
     let mut identities_only = false;
 
@@ -1010,6 +1077,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
                     &host,
                     &host_name,
                     &user,
+                    port,
                     &identity_file,
                     identities_only,
                     ssh_dir,
@@ -1018,12 +1086,15 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
             host = value.to_string();
             host_name.clear();
             user.clear();
+            port = None;
             identity_file.clear();
             identities_only = false;
         } else if keyword.eq_ignore_ascii_case("hostname") {
             host_name = value.to_string();
         } else if keyword.eq_ignore_ascii_case("user") {
             user = value.to_string();
+        } else if keyword.eq_ignore_ascii_case("port") {
+            port = value.trim().parse::<u16>().ok();
         } else if keyword.eq_ignore_ascii_case("identityfile") {
             identity_file = value.trim_matches('"').to_string();
         } else if keyword.eq_ignore_ascii_case("identitiesonly") {
@@ -1036,6 +1107,7 @@ pub fn parse_ssh_config(content: &str, ssh_dir: &Path) -> Vec<SshIdentity> {
             &host,
             &host_name,
             &user,
+            port,
             &identity_file,
             identities_only,
             ssh_dir,
@@ -1122,7 +1194,13 @@ fn read_public_key(path: &Path) -> (String, Algorithm) {
     (String::new(), Algorithm::Unknown)
 }
 
-fn read_fingerprint(path: &Path) -> String {
+fn read_fingerprint(path: &Path, cached_pub_key: &str) -> String {
+    if !cached_pub_key.is_empty()
+        && let Some(native) = openssh_sha256_fingerprint(cached_pub_key)
+    {
+        return native;
+    }
+
     let pub_path = PathBuf::from(format!("{}.pub", path.display()));
     if !pub_path.exists() {
         return String::from("(missing .pub)");
@@ -1149,6 +1227,7 @@ fn build_ssh_identity(
     alias: &str,
     host_name: &str,
     user: &str,
+    port: Option<u16>,
     identity_file: &str,
     identities_only: bool,
     ssh_dir: &Path,
@@ -1162,7 +1241,7 @@ fn build_ssh_identity(
     let fingerprint = if identity_file.is_empty() {
         String::from("(no IdentityFile)")
     } else {
-        read_fingerprint(&expanded)
+        read_fingerprint(&expanded, &public_key)
     };
 
     SshIdentity {
@@ -1175,6 +1254,7 @@ fn build_ssh_identity(
         } else {
             user.to_string()
         },
+        port,
         public_key,
         fingerprint,
         identities_only,
@@ -1192,6 +1272,7 @@ fn append_host_block(
     alias: &str,
     host_name: &str,
     user: &str,
+    port: Option<u16>,
     key_path: &str,
 ) {
     if !existing_config.is_empty() && !existing_config.ends_with('\n') {
@@ -1202,7 +1283,13 @@ fn append_host_block(
     }
     let user = normalized_user(user);
     existing_config.push_str(&format!(
-        "Host {alias}\n    HostName {host_name}\n    User {user}\n    IdentityFile {key_path}\n    IdentitiesOnly yes\n",
+        "Host {alias}\n    HostName {host_name}\n    User {user}\n"
+    ));
+    if let Some(p) = port {
+        existing_config.push_str(&format!("    Port {p}\n"));
+    }
+    existing_config.push_str(&format!(
+        "    IdentityFile {key_path}\n    IdentitiesOnly yes\n",
     ));
 }
 
@@ -1250,8 +1337,8 @@ fn discover_untracked_keys(ssh_dir: &Path, tracked_paths: &[PathBuf]) -> Vec<Dis
             continue;
         }
 
-        let (_, key_type) = read_public_key(&private_path);
-        let fingerprint = read_fingerprint(&private_path);
+        let (pub_key, key_type) = read_public_key(&private_path);
+        let fingerprint = read_fingerprint(&private_path, &pub_key);
         discovered.push(DiscoveredKey {
             key_path: private_path.display().to_string(),
             key_type,
@@ -1388,18 +1475,282 @@ pub fn recovery_hint_for_auth_failure(alias: &str, reason: &str) -> String {
     }
 }
 
-/// Classifies `ssh -T` output into [`AuthStatus`] (GitHub returns exit code 1 even on
-/// successful authentication with `"Hi <user>! You've successfully authenticated"`).
+/// Sets Unix `0600` permissions on a private key file (no-op on non-Unix).
+pub fn fix_private_key_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Sets Unix `0700` permissions on an SSH directory (no-op on non-Unix).
+pub fn fix_ssh_dir_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn restrict_file_permissions_0600(path: &Path) {
+    let _ = fix_private_key_permissions(path);
+}
+
+/// Inserts `IdentitiesOnly yes` into concrete (non-wildcard) `Host` blocks that configure an
+/// `IdentityFile` without `IdentitiesOnly yes`, preserving all comments and unrelated blocks.
+///
+/// Returns `(updated_config, modified_aliases)`.
+#[must_use]
+pub fn ensure_identities_only_in_config(content: &str) -> (String, Vec<String>) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut output: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    let mut modified_aliases = Vec::new();
+
+    let mut current_host: Option<String> = None;
+    let mut has_identity_file = false;
+    let mut has_identities_only = false;
+    let mut block_lines: Vec<&str> = Vec::new();
+
+    let flush_block = |output: &mut Vec<String>,
+                       modified: &mut Vec<String>,
+                       host: &mut Option<String>,
+                       has_id: &mut bool,
+                       has_only: &mut bool,
+                       block: &mut Vec<&str>| {
+        if let Some(alias) = host.take() {
+            let needs_insert = !is_wildcard_host(&alias) && *has_id && !*has_only;
+            let trailing_blanks = block
+                .iter()
+                .rev()
+                .take_while(|l| l.trim().is_empty())
+                .count();
+            let content_end = block.len().saturating_sub(trailing_blanks);
+            for line in &block[..content_end] {
+                output.push((*line).to_string());
+            }
+            if needs_insert {
+                output.push(String::from("    IdentitiesOnly yes"));
+                modified.push(alias);
+            }
+            for line in &block[content_end..] {
+                output.push((*line).to_string());
+            }
+        } else {
+            for line in block.iter() {
+                output.push((*line).to_string());
+            }
+        }
+        *has_id = false;
+        *has_only = false;
+        block.clear();
+    };
+
+    for raw in lines {
+        let trimmed = raw.trim();
+        if let Some((keyword, value)) = split_ssh_directive(trimmed) {
+            if keyword.eq_ignore_ascii_case("host") {
+                flush_block(
+                    &mut output,
+                    &mut modified_aliases,
+                    &mut current_host,
+                    &mut has_identity_file,
+                    &mut has_identities_only,
+                    &mut block_lines,
+                );
+                current_host = Some(value.to_string());
+            } else if keyword.eq_ignore_ascii_case("identityfile") {
+                has_identity_file = true;
+            } else if keyword.eq_ignore_ascii_case("identitiesonly") {
+                has_identities_only = value.eq_ignore_ascii_case("yes");
+            }
+        }
+        block_lines.push(raw);
+    }
+
+    flush_block(
+        &mut output,
+        &mut modified_aliases,
+        &mut current_host,
+        &mut has_identity_file,
+        &mut has_identities_only,
+        &mut block_lines,
+    );
+
+    let mut joined = output.join("\n");
+    if content.ends_with('\n') || !joined.is_empty() {
+        joined.push('\n');
+    }
+    (joined, modified_aliases)
+}
+
+/// Derives a friendly SSH alias suggestion from an existing key file path (e.g.
+/// `~/.ssh/id_ed25519_work` -> `"github-work"`, `~/.ssh/id_ed25519` -> `"github-personal"`).
+#[must_use]
+pub fn suggest_alias_from_key_path(key_path: &str) -> String {
+    let stem = Path::new(key_path.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("personal");
+    let stripped = stem.strip_suffix(".pub").unwrap_or(stem);
+
+    let mut suffix = stripped;
+    for prefix in [
+        "id_ed25519_sk_",
+        "id_ed25519_",
+        "id_ecdsa_sk_",
+        "id_ecdsa_",
+        "id_rsa_",
+        "id_dsa_",
+        "id_",
+    ] {
+        if let Some(rest) = suffix.strip_prefix(prefix) {
+            suffix = rest;
+            break;
+        }
+    }
+
+    let cleaned: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+
+    if trimmed.is_empty() || matches!(trimmed, "ed25519" | "rsa" | "ecdsa" | "ed25519-sk") {
+        String::from("github-personal")
+    } else if trimmed.starts_with("github-")
+        || trimmed.starts_with("gitlab-")
+        || trimmed.starts_with("bitbucket-")
+        || trimmed.starts_with("codeberg-")
+    {
+        trimmed.to_string()
+    } else {
+        format!("github-{trimmed}")
+    }
+}
+
+/// Formats a helpful "alias not found" message with closest-match ("Did you mean ...?") or
+/// available alias suggestions.
+#[must_use]
+pub fn format_missing_alias_error(
+    alias: &str,
+    config_path: &Path,
+    identities: &[SshIdentity],
+) -> String {
+    if identities.is_empty() {
+        return format!(
+            "SSH host alias `{alias}` not found in {} (no identities configured yet — run `nysh create` or `nysh import`)",
+            config_path.display()
+        );
+    }
+
+    let query = alias.trim().to_ascii_lowercase();
+    let best_match = identities
+        .iter()
+        .map(|id| {
+            let candidate = id.alias.to_ascii_lowercase();
+            let dist = levenshtein(&query, &candidate);
+            let bonus = usize::from(candidate.contains(&query) || query.contains(&candidate));
+            (dist.saturating_sub(bonus * 2), &id.alias)
+        })
+        .min_by_key(|(score, _)| *score)
+        .filter(|(score, _)| *score <= 3)
+        .map(|(_, name)| name.as_str());
+
+    let available: Vec<&str> = identities.iter().map(|id| id.alias.as_str()).collect();
+    match best_match {
+        Some(suggestion) => format!(
+            "SSH host alias `{alias}` not found in {}. Did you mean `{suggestion}`? (available: {})",
+            config_path.display(),
+            available.join(", ")
+        ),
+        None => format!(
+            "SSH host alias `{alias}` not found in {} (available: {})",
+            config_path.display(),
+            available.join(", ")
+        ),
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+/// Classifies `ssh -T` output into [`AuthStatus`] across GitHub, GitLab, Bitbucket,
+/// Codeberg/Gitea/Forgejo, and generic SSH hosts.
 #[must_use]
 pub fn classify_ssh_auth_output(output: &str, exited_zero: bool) -> AuthStatus {
+    // GitHub: "Hi <user>! You've successfully authenticated..."
+    // Codeberg / Gitea / Forgejo: "Hi there, <user>! You've successfully authenticated..."
+    if let Some(rest) = output.split("Hi there, ").nth(1)
+        && let Some((user, tail)) = rest.split_once('!')
+        && tail.contains("successfully authenticated")
+    {
+        return AuthStatus::Authenticated(user.trim().to_string());
+    }
     if let Some(rest) = output.split("Hi ").nth(1)
         && let Some((user, tail)) = rest.split_once('!')
         && tail.contains("successfully authenticated")
     {
         return AuthStatus::Authenticated(user.trim().to_string());
     }
+    // GitLab: "Welcome to GitLab, @<user>!"
+    if let Some(rest) = output.split("Welcome to GitLab, ").nth(1)
+        && let Some((user, _)) = rest.split_once('!')
+    {
+        let trimmed = user.trim();
+        if !trimmed.is_empty() {
+            return AuthStatus::Authenticated(trimmed.to_string());
+        }
+    }
     if output.contains("Welcome to GitLab") {
         return AuthStatus::Authenticated(String::from("gitlab"));
+    }
+    // Bitbucket: "authenticated via ssh key. You can use git to connect to Bitbucket."
+    if output.contains("Bitbucket") && output.to_ascii_lowercase().contains("authenticated") {
+        if let Some(rest) = output.split("logged in as ").nth(1)
+            && let Some(user) = rest.split(['.', '\n', '!']).next()
+            && !user.trim().is_empty()
+        {
+            return AuthStatus::Authenticated(user.trim().to_string());
+        }
+        return AuthStatus::Authenticated(String::from("bitbucket"));
+    }
+    // Generic successful authentication banner (e.g. SourceHut / self-hosted Git)
+    if output
+        .to_ascii_lowercase()
+        .contains("successfully authenticated")
+    {
+        return AuthStatus::Authenticated(String::from("ok"));
     }
     if exited_zero {
         return AuthStatus::Authenticated(String::from("ok"));
