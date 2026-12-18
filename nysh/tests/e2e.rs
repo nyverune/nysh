@@ -9,13 +9,16 @@
 
 use nyrui::prelude::*;
 use nysh::build_application_with_policy;
-use nysh::config::{AppConfig, ConfigStore, load_config_from, save_config};
+use nysh::config::{
+    AppConfig, ConfigStore, ENV_CONFIG_PATH, ENV_SSH_CONFIG_PATH, load_config_from, save_config,
+};
 use nysh::domain::{
-    AuthStatus, SshService, classify_ssh_auth_output, parse_ssh_config, remove_host_block,
+    AuthStatus, SshService, classify_ssh_auth_output, find_duplicate_host_aliases,
+    parse_ssh_config, recovery_hint_for_auth_failure, remove_host_block,
 };
 use nysh::git::{
-    GitService, RemoteProtocol, detect_identity_from_url, infer_repo_dir_name, parse_remote_url,
-    rewrite_remote_url,
+    CloneProgressTracker, GitService, RemoteProtocol, detect_identity_from_url,
+    infer_repo_dir_name, parse_remote_url, rewrite_remote_url,
 };
 use nysh::prompt::{
     CliPromptPolicy, prompt_confirm_assign, prompt_missing_authorship, prompt_select_identity,
@@ -65,9 +68,13 @@ impl TempSshEnv {
     }
 
     fn config(&self) -> AppConfig {
+        self.config_with_path(&self.dir.join("nysh_config.toml"))
+    }
+
+    fn config_with_path(&self, config_path: &Path) -> AppConfig {
         AppConfig {
             ssh_config: self.dir.join("config").to_string_lossy().into_owned(),
-            config_path: self.dir.join("nysh_config.toml"),
+            config_path: config_path.to_path_buf(),
             ..AppConfig::default()
         }
     }
@@ -464,15 +471,25 @@ fn compiled_nysh_binary_help_runs_headlessly() {
     assert!(stdout.contains("list"), "help:\n{stdout}");
     assert!(stdout.contains("create"), "help:\n{stdout}");
     assert!(stdout.contains("import"), "help:\n{stdout}");
+    assert!(stdout.contains("pubkey"), "help:\n{stdout}");
     assert!(stdout.contains("delete"), "help:\n{stdout}");
     assert!(stdout.contains("test"), "help:\n{stdout}");
     assert!(stdout.contains("inspect"), "help:\n{stdout}");
+    assert!(stdout.contains("config"), "help:\n{stdout}");
     assert!(stdout.contains("default"), "help:\n{stdout}");
     assert!(stdout.contains("profile"), "help:\n{stdout}");
     assert!(stdout.contains("repo"), "help:\n{stdout}");
     assert!(stdout.contains("assign"), "help:\n{stdout}");
     assert!(stdout.contains("clone"), "help:\n{stdout}");
     assert!(stdout.contains("diagnose"), "help:\n{stdout}");
+
+    let ver_output = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("spawn nysh --version");
+    assert!(ver_output.status.success());
+    let ver_stdout = String::from_utf8_lossy(&ver_output.stdout);
+    assert!(ver_stdout.contains("0.3.0"), "version:\n{ver_stdout}");
 }
 
 #[tokio::test]
@@ -665,7 +682,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("v0.2.1"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("v0.3.0"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
     assert!(
@@ -695,7 +712,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         "top outer margin should be blank:\n{snapshot}"
     );
     assert!(
-        lines[1].contains("Nysh") && lines[1].contains("v0.2.1"),
+        lines[1].contains("Nysh") && lines[1].contains("v0.3.0"),
         "main panel top border should carry title and version:\n{snapshot}"
     );
     let bottom_hints_row = lines[lines.len() - 3];
@@ -1683,6 +1700,7 @@ async fn tui_clone_view_validates_previews_and_clones_with_authorship() {
         AppContext::new()
             .with_service(env.service())
             .with_service(ConfigStore::new(cfg.clone()))
+            .with_service(CloneProgressTracker::new())
             .with_service(git),
     );
     let mut driver = NyshTuiDriver::new(ctx, cfg, ThemeMode::Nyverune);
@@ -1692,9 +1710,18 @@ async fn tui_clone_view_validates_previews_and_clones_with_authorship() {
     driver.dispatch_event(&key(KeyCode::Char('k')));
     assert_eq!(driver.current_route(), NyshRoute::Clone);
 
+    // Ctrl+T must NOT toggle theme while on the Clone route, and hint must be hidden
+    assert_eq!(driver.theme_mode(), ThemeMode::Nyverune);
+    driver.dispatch_event(&key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert_eq!(driver.theme_mode(), ThemeMode::Nyverune);
+
     // Submitting empty URL renders shared validation error
     driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
     let invalid = driver.render_snapshot(110, 24).expect("invalid clone");
+    assert!(
+        !invalid.contains("[Ctrl+T]"),
+        "Ctrl+T theme hint should be hidden in Clone view:\n{invalid}"
+    );
     assert!(
         invalid.contains("Repository URL is required"),
         "snapshot:\n{invalid}"
@@ -1714,11 +1741,17 @@ async fn tui_clone_view_validates_previews_and_clones_with_authorship() {
         "snapshot:\n{preview}"
     );
 
-    // Submit -> clones repo and configures local Git authorship
+    // Submit -> clones repo, ignores immediate duplicate submit, and shows completion feedback
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
     driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
     driver.settle_async().await;
 
     assert_eq!(driver.current_route(), NyshRoute::Identities);
+    let done_snap = driver.render_snapshot(110, 24).expect("done clone snap");
+    assert!(
+        done_snap.contains("Cloned `cloned-tui`"),
+        "expected completion feedback banner:\n{done_snap}"
+    );
     let cloned_dir = workspace.join("cloned-tui");
     assert!(cloned_dir.join("README.md").exists());
     assert_eq!(
@@ -1914,5 +1947,521 @@ async fn cli_clone_auto_derives_authorship_from_pubkey_supports_positional_dir_a
     assert_eq!(
         saved_profile.git_email.as_deref(),
         Some("custom@nyverune.dev")
+    );
+}
+
+#[test]
+fn clone_progress_tracker_guards_concurrent_clones_and_supports_cancellation() {
+    let tracker = CloneProgressTracker::new();
+    assert!(tracker.try_start("git@github.com:nyverune/nysh.git"));
+    // Second concurrent start is rejected
+    assert!(!tracker.try_start("git@github.com:nyverune/other.git"));
+
+    tracker.push_line("Cloning into 'nysh'...");
+    tracker.push_line("Receiving objects: 20% (20/100)");
+    tracker.push_line("Receiving objects: 85% (85/100)");
+    let snap = tracker.snapshot();
+    assert!(snap.in_progress);
+    assert_eq!(snap.latest_line, "Receiving objects: 85% (85/100)");
+    // Same stage (`Receiving objects:`) is updated in-place instead of duplicated
+    assert_eq!(
+        snap.recent_lines
+            .iter()
+            .filter(|l| l.starts_with("Receiving objects:"))
+            .count(),
+        1
+    );
+
+    assert!(!tracker.is_cancelled());
+    tracker.request_cancel();
+    assert!(tracker.is_cancelled());
+
+    tracker.finish();
+    assert!(!tracker.snapshot().in_progress);
+    // After finishing, a new clone can start and resets cancellation
+    assert!(tracker.try_start("git@github.com:nyverune/next.git"));
+    assert!(!tracker.is_cancelled());
+    tracker.finish();
+}
+
+#[tokio::test]
+async fn cli_config_init_update_and_validate_detects_syntax_and_semantic_issues() {
+    let env = TempSshEnv::new("cli_config_manage");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWork dev@company.com",
+    );
+
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let cfg = env.config_with_path(&cfg_path);
+
+    // 1. `nysh config --init` writes a documented starter TOML file
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(cfg.clone(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "config", "--init"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(cfg_path.exists());
+    let init_json = String::from_utf8_lossy(&stdout);
+    assert!(
+        init_json.contains("\"initialized\": true"),
+        "json:\n{init_json}"
+    );
+    assert!(init_json.contains("\"valid\": true"), "json:\n{init_json}");
+
+    // 2. Re-running `--init` without `--force` refuses to overwrite existing config (conflict = 3)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(cfg.clone(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "config", "--init"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(3));
+
+    // 3. Updating theme and key_type persists cleanly to config.toml
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "table",
+                "config",
+                "--theme",
+                "light",
+                "--key-type",
+                "rsa",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let reloaded = load_config_from(&cfg_path);
+    assert!(reloaded.appearance.is_light());
+    assert_eq!(reloaded.ssh.key_type, "rsa");
+
+    // 4. `nysh create` without `--algorithm` uses configured `ssh.key_type` ("rsa")
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(reloaded.clone(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "json",
+                "create",
+                "--alias",
+                "github-rsa-default",
+                "--email",
+                "rsa@nyverune.dev",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let created_json = String::from_utf8_lossy(&stdout);
+    assert!(
+        created_json.contains("\"key_type\": \"rsa\""),
+        "expected rsa key from config.ssh.key_type:\n{created_json}"
+    );
+
+    // 5. Invalid TOML syntax causes `nysh config --validate` to fail with validation exit code 65
+    fs::write(&cfg_path, "[appearance\ntheme = \"broken\"").expect("write broken toml");
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(cfg.clone(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "config", "--validate"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+
+    // 6. Semantic issues (stale default_identity + orphaned profile) fail `--validate`
+    fs::write(
+        &cfg_path,
+        "[appearance]\ntheme = \"nyverune\"\n\n[ssh]\ndefault_identity = \"missing-alias\"\n\n[identities.ghost]\ngit_name = \"Ghost\"\n",
+    )
+    .expect("write stale config");
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "config"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let view_json = String::from_utf8_lossy(&stdout);
+    assert!(
+        view_json.contains("config.stale_default_identity"),
+        "json:\n{view_json}"
+    );
+    assert!(
+        view_json.contains("config.orphaned_profile"),
+        "json:\n{view_json}"
+    );
+
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(load_config_from(&cfg_path), env.service())
+        .run_with_args_and_io(
+            ["nysh", "config", "--validate"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(65));
+}
+
+#[tokio::test]
+async fn cli_pubkey_outputs_public_key_in_all_formats_and_errors_on_missing() {
+    let env = TempSshEnv::new("cli_pubkey");
+    let expected_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPubKeyTest work@nyverune.dev";
+    env.seed_identity("github-work", "github.com", expected_pub);
+
+    // Plain format prints only the raw single-line public key for easy piping
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "plain", "pubkey", "github-work"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), expected_pub);
+
+    // JSON format includes alias, fingerprint, public_key_path, and public_key
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "pubkey", "github-work"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("\"alias\": \"github-work\""), "json:\n{json}");
+    assert!(json.contains(expected_pub), "json:\n{json}");
+
+    // Unknown alias returns not-found exit code (2)
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "pubkey", "nonexistent"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(2));
+}
+
+#[tokio::test]
+async fn cli_doctor_works_outside_git_repo_and_detects_ssh_config_and_git_issues() {
+    let env = TempSshEnv::new("cli_doctor");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDoctorWork dev@company.com",
+    );
+
+    // Append a duplicate `Host github-work` block to test duplicate alias detection
+    let ssh_cfg_path = env.dir.join("config");
+    let mut raw_ssh = fs::read_to_string(&ssh_cfg_path).expect("read ssh config");
+    raw_ssh.push_str(
+        "\nHost github-work\n    HostName github.com\n    User git\n    IdentityFile ~/.ssh/other\n",
+    );
+    fs::write(&ssh_cfg_path, &raw_ssh).expect("write duplicate host");
+    assert_eq!(
+        find_duplicate_host_aliases(&raw_ssh),
+        vec![String::from("github-work")]
+    );
+
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.set_default_identity(Some(String::from("stale-alias")));
+    cfg.upsert_identity_profile(
+        "orphaned-alias",
+        Some(String::from("Ghost")),
+        Some(String::from("not-an-email")),
+    );
+    save_config(&cfg).expect("save config");
+
+    // 1. Running `nysh doctor` outside any Git repository succeeds and reports global checks
+    let non_repo_dir = env.dir.join("not-a-repo");
+    fs::create_dir_all(&non_repo_dir).expect("create non-repo dir");
+    let git_outside = GitService::with_working_dir(&non_repo_dir);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(cfg.clone(), env.service(), git_outside)
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "doctor"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let outside_json = String::from_utf8_lossy(&stdout);
+    assert!(
+        outside_json.contains("git.not_in_repo"),
+        "expected git.not_in_repo:\n{outside_json}"
+    );
+    assert!(
+        outside_json.contains("ssh.duplicate_alias"),
+        "expected ssh.duplicate_alias:\n{outside_json}"
+    );
+    assert!(
+        outside_json.contains("config.stale_default_identity"),
+        "expected stale_default_identity:\n{outside_json}"
+    );
+    assert!(
+        outside_json.contains("config.orphaned_profile"),
+        "expected orphaned_profile:\n{outside_json}"
+    );
+    assert!(
+        outside_json.contains("config.invalid_profile_email"),
+        "expected invalid_profile_email:\n{outside_json}"
+    );
+
+    // 2. Inside a Git repo with `core.sshCommand` override and mismatched pushurl
+    let repo_dir = env.init_git_repo("doctor-repo", Some("git@github-work:nyverune/demo.git"));
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args([
+                "config",
+                "--local",
+                "core.sshCommand",
+                "ssh -i ~/.ssh/override"
+            ])
+            .status()
+            .expect("set core.sshCommand")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args([
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "git@github.com:nyverune/other-push.git",
+            ])
+            .status()
+            .expect("set pushurl")
+            .success()
+    );
+
+    let git_inside = GitService::with_working_dir(&repo_dir);
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git_inside)
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "diagnose"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let inside_table = String::from_utf8_lossy(&stdout);
+    assert!(
+        inside_table.contains("git.ssh_command_override"),
+        "expected core.sshCommand diagnostic:\n{inside_table}"
+    );
+    assert!(
+        inside_table.contains("remote.pushurl_mismatch"),
+        "expected pushurl mismatch diagnostic:\n{inside_table}"
+    );
+    assert!(
+        inside_table.contains("hint:"),
+        "expected actionable recovery hints:\n{inside_table}"
+    );
+}
+
+#[test]
+fn recovery_hints_cover_common_ssh_auth_failure_patterns() {
+    let perm = recovery_hint_for_auth_failure("github-work", "Permission denied (publickey).");
+    assert!(perm.contains("nysh pubkey github-work --copy"));
+    assert!(perm.contains("github.com/settings/keys"));
+
+    let hostkey = recovery_hint_for_auth_failure("github-work", "Host key verification failed.");
+    assert!(hostkey.contains("known_hosts"));
+
+    let bad_perm = recovery_hint_for_auth_failure("github-work", "Bad owner or permissions");
+    assert!(bad_perm.contains("chmod 600"));
+
+    let open_key = recovery_hint_for_auth_failure("github-work", "UNPROTECTED PRIVATE KEY FILE!");
+    assert!(open_key.contains("chmod 600"));
+
+    let dns =
+        recovery_hint_for_auth_failure("github-work", "ssh: Could not resolve hostname github.com");
+    assert!(dns.contains("HostName"));
+
+    let timeout = recovery_hint_for_auth_failure("github-work", "Connection timed out");
+    assert!(timeout.contains("ssh.github.com"));
+}
+
+#[test]
+fn compiled_nysh_binary_end_to_end_with_env_overrides() {
+    let env = TempSshEnv::new("compiled_binary_e2e");
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let ssh_cfg_path = env.dir.join("config");
+    let key_path = env.write_untracked_key("id_ed25519_bin", 0o600);
+    let bin = env!("CARGO_BIN_EXE_nysh");
+
+    // 1. `nysh config --init` using NYSH_CONFIG and NYSH_SSH_CONFIG
+    let init_out = Command::new(bin)
+        .env(ENV_CONFIG_PATH, &cfg_path)
+        .env(ENV_SSH_CONFIG_PATH, &ssh_cfg_path)
+        .args(["config", "--init"])
+        .output()
+        .expect("run nysh config --init");
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(cfg_path.exists());
+
+    // 2. `nysh import` adopts the isolated key
+    let import_out = Command::new(bin)
+        .env(ENV_CONFIG_PATH, &cfg_path)
+        .env(ENV_SSH_CONFIG_PATH, &ssh_cfg_path)
+        .args([
+            "import",
+            "--alias",
+            "github-bin",
+            "--key-path",
+            key_path.to_str().expect("utf8 key path"),
+            "--default",
+        ])
+        .output()
+        .expect("run nysh import");
+    assert!(
+        import_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    // 3. `nysh pubkey github-bin --format plain` returns the public key
+    let pub_out = Command::new(bin)
+        .env(ENV_CONFIG_PATH, &cfg_path)
+        .env(ENV_SSH_CONFIG_PATH, &ssh_cfg_path)
+        .args(["--format", "plain", "pubkey", "github-bin"])
+        .output()
+        .expect("run nysh pubkey");
+    assert!(pub_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&pub_out.stdout)
+            .trim()
+            .starts_with("ssh-ed25519 ")
+    );
+
+    // 4. `nysh doctor --format json` runs cleanly in a non-repo working directory
+    let non_repo = env.dir.join("clean-cwd");
+    fs::create_dir_all(&non_repo).expect("create clean-cwd");
+    let doctor_out = Command::new(bin)
+        .current_dir(&non_repo)
+        .env(ENV_CONFIG_PATH, &cfg_path)
+        .env(ENV_SSH_CONFIG_PATH, &ssh_cfg_path)
+        .args(["--format", "json", "doctor"])
+        .output()
+        .expect("run nysh doctor");
+    assert!(
+        doctor_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(doctor_json.contains("config.valid"), "json:\n{doctor_json}");
+    assert!(
+        doctor_json.contains("ssh.identities_healthy"),
+        "json:\n{doctor_json}"
+    );
+}
+
+#[tokio::test]
+async fn tui_loads_initial_theme_and_default_key_type_from_config_and_persists_toggle() {
+    let env = TempSshEnv::new("tui_config_prefs");
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.appearance.theme = String::from("light");
+    cfg.ssh.key_type = String::from("ecdsa");
+    save_config(&cfg).expect("save initial config");
+
+    let initial_theme = ThemeMode::from_config(&cfg);
+    assert_eq!(initial_theme, ThemeMode::Light);
+
+    let ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone())),
+    );
+    let mut driver = NyshTuiDriver::new(ctx, cfg, initial_theme);
+    driver.settle_async().await;
+
+    assert_eq!(driver.theme_mode(), ThemeMode::Light);
+
+    // Pressing Ctrl+T switches theme to Nyverune and persists it to config.toml
+    driver.dispatch_event(&key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert_eq!(driver.theme_mode(), ThemeMode::Nyverune);
+    let persisted = load_config_from(&cfg_path);
+    assert_eq!(persisted.appearance.theme, "nyverune");
+
+    // Pressing `n` opens Create form pre-filled with `ssh.key_type` ("ecdsa")
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    assert_eq!(driver.current_route(), NyshRoute::Create);
+    let create_snap = driver.render_snapshot(100, 24).expect("create snapshot");
+    assert!(
+        create_snap.contains("ecdsa"),
+        "expected default key_type `ecdsa` in create form:\n{create_snap}"
     );
 }
