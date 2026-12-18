@@ -5,6 +5,19 @@ All notable changes to **Nysh** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-18
+
+### Added
+- **Native pure-Rust OpenSSH `SHA256` fingerprinting**: computes key fingerprints directly from `.pub` files without spawning `ssh-keygen -lf` subprocesses per identity, significantly accelerating `list`, `inspect`, `doctor`, and TUI refreshes.
+- **Safe auto-remediation (`nysh doctor --fix`)**: automatically tightens `~/.ssh` (`0700`), `~/.ssh/config` (`0600`), and private key (`0600`) permissions on Unix, inserts missing `IdentitiesOnly yes` into concrete `Host` blocks, regenerates missing `.pub` files for unencrypted keys, initializes missing `config.toml`, and cleans stale `default_identity` and orphaned profiles.
+- **SSH `Port` support & `--fix-permissions`**: `nysh create` and `nysh import` now support `--port <N>` (e.g. `ssh.github.com:443`), and `nysh import --fix-permissions` tightens open key permissions automatically.
+- **Multi-provider auth classification**: extended `ssh -T` detection to support GitHub, GitLab (extracting `@username`), Bitbucket, and Codeberg/Gitea/Forgejo.
+- **Friendlier CLI ergonomics**: fuzzy "Did you mean...?" alias suggestions on typos, optional interactive `<alias>` (and `switch` alias + no-op detection) on `nysh assign`, next-step guidance after `create`, onboarding hints on empty `list`, and recovery hints on failed `test`.
+- **Upgraded TUI UX**: welcoming onboarding empty state, live `/` identity filter (by alias, host, key type, path, or Git profile), `?` Quick Guide & Shortcuts modal, one-keystroke adopt (`↑/↓` + `Enter`/`i`) for untracked keys in Inspect view, available aliases hint in Clone view, `host:port` display, and inline auth recovery hints in Details.
+
+### Changed
+- Offloaded `ssh -T` handshakes and `doctor --fix` to `tokio::task::spawn_blocking` so the TUI remains responsive during network checks.
+
 ## [0.3.0] — 2026-12-18
 
 ### Added

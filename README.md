@@ -104,7 +104,7 @@ Or download an archive directly from [GitHub Releases](https://github.com/nyveru
 
 ```bash
 sha256sum -c checksums.txt --ignore-missing
-tar -xzf nysh-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf nysh-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ### From Source
@@ -128,6 +128,7 @@ nysh list --format table
 nysh list --host github --format json
 nysh create --alias github-work --host-name github.com --email dev@company.com --git-name "Nyverune Work" --git-email dev@company.com
 nysh import --alias github-personal --key-path ~/.ssh/id_ed25519 --host-name github.com --default
+nysh import --alias github-443 --key-path ~/.ssh/id_work --host-name ssh.github.com --port 443 --fix-permissions
 nysh pubkey github-work --copy             # print public key & copy to clipboard
 nysh pubkey github-work --format plain     # output raw single-line .pub for shell piping
 nysh config --init                         # write a documented starter ~/.config/nysh/config.toml
@@ -136,10 +137,11 @@ nysh config --validate                     # validate config.toml syntax & refer
 nysh default github-personal               # set default SSH identity in config.toml
 nysh profile github-work --git-name "Nyverune Work" --git-email dev@company.com
 nysh repo --format table                   # detect current Git repo, remotes, SSH alias & diagnostics
-nysh assign github-work                    # preview remote URL & local Git authorship changes
-nysh assign github-work --yes              # confirm and apply remote URL & local authorship update
+nysh assign                                # interactively choose an identity (or default_identity) to assign
+nysh assign github-work --yes              # confirm and apply remote URL & local authorship update (alias: `switch`/`use`)
 nysh clone git@github.com:org/repo.git     # clone using default_identity (or --identity <alias>) & set local Git author
 nysh doctor                                # run full env, config.toml, SSH health & Git repo diagnostics
+nysh doctor --fix                          # safely auto-fix permissions, IdentitiesOnly, missing .pub & stale config
 nysh diagnose --test-auth                  # include live `ssh -T` authentication check & recovery hints
 nysh inspect --format table                # inspect ~/.ssh/config, key health & untracked keys
 nysh test github-work
@@ -156,14 +158,16 @@ nysh
 | --- | --- | --- |
 | `n` | Identities | Create a new SSH identity (uses `ssh.key_type` from `config.toml`) |
 | `i` | Identities | Import an existing private key (verifies Unix `0600` permissions) |
+| `/` | Identities | Live filter identities by alias, host, key type, or Git email (`Esc` clears) |
 | `g` | Identities | Inspect current Git repository, remotes & diagnostics (`a` to assign, `t` to test auth) |
 | `k` | Identities | Identity-aware `git clone` with live SSH URL preview & progress streaming |
 | `p` | Identities | Edit per-identity Git authorship profile (`git_name`, `git_email`) |
 | `s` | Identities | Set selected identity as default SSH identity |
-| `v` | Identities | Inspect `~/.ssh/config`, key health, untracked keys & `config.toml` status |
+| `v` | Identities | Inspect `~/.ssh/config`, key health & adopt untracked keys with `↑/↓` + `Enter` |
 | `c` | Identities | Copy selected public key to clipboard |
-| `t` | Identities | Test SSH authentication via `ssh -T` |
+| `t` | Identities | Test SSH authentication via `ssh -T` (GitHub, GitLab, Bitbucket, Codeberg/Forgejo) |
 | `d` | Identities | Remove SSH config alias (focus-trapping confirmation; preserves private key) |
+| `?` | Identities / Inspect / Repo | Open Quick Guide & Keyboard Shortcuts overlay |
 | `Ctrl+P` | Global | Open fuzzy `CommandPalette` |
 | `Ctrl+T` | Global | Toggle & persist Nyverune / Light theme |
 | `q` / `Ctrl+C` | Global | Confirm exit / immediate quit (cancels any active clone) |
