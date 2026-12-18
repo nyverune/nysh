@@ -14,10 +14,10 @@
 use crate::actions::{
     AssignRepoIdentity, AssignRepoIdentityInput, CloneRepo, CloneRepoInput,
     ConfigureIdentityProfile, ConfigureIdentityProfileInput, CreateIdentity, CreateIdentityInput,
-    DeleteIdentity, DeleteIdentityInput, DiagnoseRepo, DiagnoseRepoInput, ImportIdentity,
-    ImportIdentityInput, InspectGitRepo, InspectGitRepoInput, InspectSshConfig,
-    InspectSshConfigInput, ListIdentities, ListIdentitiesInput, SetDefaultIdentity,
-    SetDefaultIdentityInput, TestIdentity, TestIdentityInput,
+    DeleteIdentity, DeleteIdentityInput, DiagnoseRepo, ImportIdentity, ImportIdentityInput,
+    InspectGitRepo, InspectGitRepoInput, InspectSshConfig, InspectSshConfigInput, ListIdentities,
+    ListIdentitiesInput, SetDefaultIdentity, SetDefaultIdentityInput, TestIdentity,
+    TestIdentityInput,
 };
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::{
@@ -25,8 +25,8 @@ use crate::domain::{
     RemovedIdentity, SshIdentity, SshInspection, SshService,
 };
 use crate::git::{
-    CloneRepoResult, DiagnosticSeverity, GitRepoInspection, RepoAssignmentPlan,
-    resolve_identity_authorship, rewrite_remote_url,
+    CloneProgressSnapshot, CloneProgressTracker, CloneRepoResult, DiagnosticSeverity,
+    GitRepoInspection, RepoAssignmentPlan, resolve_identity_authorship, rewrite_remote_url,
 };
 use crate::prompt::CliPromptPolicy;
 use nyrui::crossterm::event;
@@ -120,6 +120,17 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    /// Resolves the initial [`ThemeMode`] from `[appearance].theme` in [`AppConfig`].
+    #[inline]
+    #[must_use]
+    pub fn from_config(config: &AppConfig) -> Self {
+        if config.appearance.is_light() {
+            Self::Light
+        } else {
+            Self::Nyverune
+        }
+    }
+
     /// Returns the toggled [`ThemeMode`].
     #[inline]
     #[must_use]
@@ -146,6 +157,16 @@ impl ThemeMode {
         match self {
             Self::Nyverune => "Nyverune",
             Self::Light => "Light",
+        }
+    }
+
+    /// Lowercase preset identifier stored under `[appearance].theme` in `config.toml`.
+    #[inline]
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::Nyverune => "nyverune",
+            Self::Light => "light",
         }
     }
 }
@@ -625,6 +646,7 @@ pub struct NyshAppStatus {
     route: Rc<Cell<NyshRoute>>,
     theme_mode: Rc<Cell<ThemeMode>>,
     should_quit: Rc<Cell<bool>>,
+    clone_in_progress: Rc<Cell<bool>>,
 }
 
 impl NyshAppStatus {
@@ -647,6 +669,13 @@ impl NyshAppStatus {
     #[must_use]
     pub fn should_quit(&self) -> bool {
         self.should_quit.get()
+    }
+
+    /// Returns `true` while an interactive `git clone` is running.
+    #[inline]
+    #[must_use]
+    pub fn clone_in_progress(&self) -> bool {
+        self.clone_in_progress.get()
     }
 }
 
@@ -736,6 +765,8 @@ pub enum NyshMsg {
     SetCloneGitEmail(String),
     /// Validates [`FormState<CloneRepoInput>`] and dispatches [`CloneRepo`].
     SubmitClone,
+    /// Receives live `git clone --progress` updates while cloning.
+    CloneProgressTick(CloneProgressSnapshot),
     /// Receives [`CloneRepo`] completion.
     CloneFinished(Result<CloneRepoResult, AppError>),
     /// Pushes [`NyshRoute::Profile`] onto [`Router`] for the selected identity.
@@ -825,6 +856,10 @@ pub struct NyshApp {
     inspection: Option<SshInspection>,
     repo_inspection: Option<GitRepoInspection>,
     repo_error: Option<String>,
+    clone_in_progress: bool,
+    clone_progress: CloneProgressSnapshot,
+    clone_spinner_tick: usize,
+    last_clone_banner: Option<String>,
     theme_mode: ThemeMode,
     status_message: SharedStr,
     delete_modal: Option<(OverlayId, String)>,
@@ -1295,10 +1330,22 @@ impl NyshApp {
                 .into_node()
         };
 
-        Column::new()
+        let mut col = Column::new()
             .child_with(Constraint::Length(1), section_header)
-            .child(Divider::new())
-            .child_with(Constraint::Min(3), list_section)
+            .child(Divider::new());
+
+        if let Some(banner) = &self.last_clone_banner {
+            col = col.child_with(
+                Constraint::Length(1),
+                TextNode::new(banner.clone()).style(
+                    Style::default()
+                        .fg(theme.palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
+        }
+
+        col.child_with(Constraint::Min(3), list_section)
             .child(Divider::new())
             .child_with(Constraint::Length(8), self.render_details_panel(theme))
             .into_node()
@@ -1374,12 +1421,13 @@ impl NyshApp {
             },
             theme,
         );
+        let algo_val = vals.algorithm.as_deref().unwrap_or("");
         let algo_field = self.render_form_field(
             FormFieldSpec {
                 key: "field-algorithm",
                 label: "Algorithm:",
-                placeholder: "ed25519",
-                value: &vals.algorithm,
+                placeholder: self.config.ssh.key_type.as_str(),
+                value: algo_val,
                 password: false,
                 error: self.form.first_field_error("algorithm"),
                 on_change: ctx.callback(NyshMsg::SetAlgorithm),
@@ -1542,6 +1590,20 @@ impl NyshApp {
                     }
                 ))
                 .style(Style::default().fg(theme.palette.info)),
+            )
+            .child_with(
+                Constraint::Length(1),
+                TextNode::new(format!(
+                    " Nysh Config: {} ({}) | Key Type: {}",
+                    self.config.config_path.display(),
+                    if self.config.config_path.exists() {
+                        "present"
+                    } else {
+                        "defaults"
+                    },
+                    self.config.ssh.key_type
+                ))
+                .style(Style::default().fg(theme.palette.fg_muted)),
             )
             .child_with(
                 Constraint::Length(1),
@@ -1735,7 +1797,7 @@ impl NyshApp {
             ),
         );
 
-        for diag in report.diagnostics.iter().take(5) {
+        for diag in report.diagnostics.iter().take(4) {
             let color = match diag.severity {
                 DiagnosticSeverity::Ok => theme.palette.success,
                 DiagnosticSeverity::Info => theme.palette.info,
@@ -1747,12 +1809,74 @@ impl NyshApp {
                 TextNode::new(format!("   [{}] {}", diag.severity, diag.message))
                     .style(Style::default().fg(color)),
             );
+            if matches!(
+                diag.severity,
+                DiagnosticSeverity::Warning | DiagnosticSeverity::Error
+            ) && let Some(hint) = &diag.suggestion
+            {
+                col = col.child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!("      ↳ {hint}"))
+                        .style(Style::default().fg(theme.palette.fg_muted)),
+                );
+            }
         }
 
         col.into_node()
     }
 
     fn render_clone_view(&self, ctx: &RenderContext<Self>, theme: &Theme) -> UiNode {
+        if self.clone_in_progress {
+            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let frame = SPINNER[self.clone_spinner_tick % SPINNER.len()];
+            let target = if self.clone_progress.target.is_empty() {
+                self.clone_form.values().url.as_str()
+            } else {
+                self.clone_progress.target.as_str()
+            };
+
+            let mut col = Column::new()
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(" {frame} Cloning repository: {target}")).style(
+                        Style::default()
+                            .fg(theme.palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                )
+                .child(Divider::new())
+                .child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!(
+                        " Status: {}",
+                        if self.clone_progress.latest_line.is_empty() {
+                            "Starting git clone..."
+                        } else {
+                            self.clone_progress.latest_line.as_str()
+                        }
+                    ))
+                    .style(Style::default().fg(theme.palette.info)),
+                )
+                .child(Divider::new());
+
+            for line in &self.clone_progress.recent_lines {
+                col = col.child_with(
+                    Constraint::Length(1),
+                    TextNode::new(format!("   {line}"))
+                        .style(Style::default().fg(theme.palette.fg_primary)),
+                );
+            }
+
+            col = col.child(Spacer::length(1)).child_with(
+                Constraint::Length(1),
+                TextNode::new(
+                    " Cloning in progress (duplicate submit disabled • Esc returns to list • Ctrl+C cancels)",
+                )
+                .style(Style::default().fg(theme.palette.fg_muted)),
+            );
+            return col.into_node();
+        }
+
         let vals = self.clone_form.values();
         let submit = ctx.callback(|_: String| NyshMsg::SubmitClone);
 
@@ -2008,6 +2132,7 @@ impl Component for NyshApp {
         props.status.route.set(NyshRoute::Identities);
         props.status.theme_mode.set(props.initial_theme);
         props.status.should_quit.set(false);
+        props.status.clone_in_progress.set(false);
 
         Self {
             config: props.config.clone(),
@@ -2021,6 +2146,10 @@ impl Component for NyshApp {
             inspection: None,
             repo_inspection: None,
             repo_error: None,
+            clone_in_progress: false,
+            clone_progress: CloneProgressSnapshot::default(),
+            clone_spinner_tick: 0,
+            last_clone_banner: None,
             theme_mode: props.initial_theme,
             status_message: SharedStr::Static("Ready"),
             delete_modal: None,
@@ -2169,6 +2298,17 @@ impl Component for NyshApp {
             }
             NyshMsg::OpenCreateView => {
                 self.form.reset();
+                let default_algo = if self.config.ssh.key_type.trim().is_empty() {
+                    String::from("ed25519")
+                } else {
+                    self.config.ssh.key_type.trim().to_string()
+                };
+                self.form.set_field(
+                    "algorithm",
+                    |v| &v.algorithm,
+                    |v| &mut v.algorithm,
+                    Some(default_algo),
+                );
                 let _ = self.router.push(NyshRoute::Create);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::Static("Creating new SSH identity");
@@ -2236,8 +2376,8 @@ impl Component for NyshApp {
                     self.status.route.set(*self.router.current());
                 }
                 self.repo_error = None;
-                drop(ctx.dispatch::<DiagnoseRepo>(
-                    DiagnoseRepoInput {
+                drop(ctx.dispatch::<InspectGitRepo>(
+                    InspectGitRepoInput {
                         path: None,
                         test_auth: true,
                     },
@@ -2366,6 +2506,12 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::OpenCloneView => {
+                if self.clone_in_progress {
+                    let _ = self.router.push(NyshRoute::Clone);
+                    self.status.route.set(*self.router.current());
+                    return ShouldRender::Yes;
+                }
+                self.last_clone_banner = None;
                 let default_or_selected = self
                     .config
                     .default_identity()
@@ -2440,39 +2586,90 @@ impl Component for NyshApp {
                     .set_field("git_email", |v| &v.git_email, |v| &mut v.git_email, opt);
                 ShouldRender::Yes
             }
-            NyshMsg::SubmitClone => match self.clone_form.submit() {
-                Ok(valid) => {
-                    let input = valid.clone();
-                    drop(ctx.dispatch::<CloneRepo>(input, NyshMsg::CloneFinished));
-                    self.status_message = SharedStr::Static("Cloning Git repository...");
-                    ShouldRender::Yes
+            NyshMsg::SubmitClone => {
+                if self.clone_in_progress {
+                    self.status_message = SharedStr::from(format!(
+                        "Clone already in progress: {}",
+                        self.clone_progress.latest_line
+                    ));
+                    return ShouldRender::Yes;
                 }
-                Err(_) => {
-                    self.status_message =
-                        SharedStr::Static("Fix validation errors before cloning repository");
-                    ShouldRender::Yes
+                match self.clone_form.submit() {
+                    Ok(valid) => {
+                        let input = valid.clone();
+                        self.clone_in_progress = true;
+                        self.status.clone_in_progress.set(true);
+                        self.clone_spinner_tick = 0;
+                        self.last_clone_banner = None;
+                        self.clone_progress = CloneProgressSnapshot {
+                            in_progress: true,
+                            target: input.url.clone(),
+                            latest_line: String::from("Starting git clone..."),
+                            recent_lines: vec![String::from("Starting git clone...")],
+                            revision: 0,
+                        };
+                        drop(ctx.dispatch::<CloneRepo>(input, NyshMsg::CloneFinished));
+                        self.status_message = SharedStr::Static("⠋ Cloning Git repository...");
+                        ShouldRender::Yes
+                    }
+                    Err(_) => {
+                        self.status_message =
+                            SharedStr::Static("Fix validation errors before cloning repository");
+                        ShouldRender::Yes
+                    }
                 }
-            },
+            }
+            NyshMsg::CloneProgressTick(snap) => {
+                if self.clone_in_progress {
+                    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                    self.clone_spinner_tick = self.clone_spinner_tick.wrapping_add(1);
+                    let frame = SPINNER[self.clone_spinner_tick % SPINNER.len()];
+                    if !snap.latest_line.is_empty() {
+                        let brief: String = snap.latest_line.chars().take(52).collect();
+                        self.status_message = SharedStr::from(format!("{frame} {brief}"));
+                    }
+                    if snap.in_progress || !snap.recent_lines.is_empty() {
+                        self.clone_progress = snap;
+                    }
+                    ShouldRender::Yes
+                } else {
+                    ShouldRender::No
+                }
+            }
             NyshMsg::CloneFinished(Ok(result)) => {
+                self.clone_in_progress = false;
+                self.status.clone_in_progress.set(false);
+                self.clone_progress = CloneProgressSnapshot::default();
                 self.clone_form.reset();
                 self.sync_config_from_store(ctx);
                 let _ = self.router.replace(NyshRoute::Identities);
                 self.status.route.set(*self.router.current());
-                self.status_message = SharedStr::from(format!(
-                    "Cloned `{}` using `{}` ({} <{}>)",
-                    result.destination,
-                    result.identity_alias,
+                let folder = std::path::Path::new(&result.destination)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&result.destination);
+                let author = format!(
+                    "{} <{}>",
                     result.configured_git_name.as_deref().unwrap_or("unset"),
                     result.configured_git_email.as_deref().unwrap_or("unset")
+                );
+                self.last_clone_banner = Some(format!(
+                    " ✓ Cloned `{folder}` ({}) | Author: {author}",
+                    result.identity_alias
                 ));
+                self.status_message =
+                    SharedStr::from(format!("✓ Cloned `{folder}` ({})", result.identity_alias));
                 ShouldRender::Yes
             }
             NyshMsg::CloneFinished(Err(err)) => {
+                self.clone_in_progress = false;
+                self.status.clone_in_progress.set(false);
+                self.clone_progress = CloneProgressSnapshot::default();
                 if !self.clone_form.apply_app_error(&err) {
                     self.clone_form
                         .set_form_error(Some(SharedStr::from(err.to_string())));
                 }
-                self.status_message = SharedStr::from(format!("Clone failed: {err}"));
+                self.status_message = SharedStr::from(format!("✗ Clone failed: {err}"));
                 ShouldRender::Yes
             }
             NyshMsg::OpenProfileView => {
@@ -2576,8 +2773,13 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetAlgorithm(val) => {
+                let next = if val.trim().is_empty() {
+                    None
+                } else {
+                    Some(val)
+                };
                 self.form
-                    .set_field("algorithm", |v| &v.algorithm, |v| &mut v.algorithm, val);
+                    .set_field("algorithm", |v| &v.algorithm, |v| &mut v.algorithm, next);
                 ShouldRender::Yes
             }
             NyshMsg::SetPassphrase(val) => {
@@ -2737,6 +2939,14 @@ impl Component for NyshApp {
             NyshMsg::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggled();
                 self.status.theme_mode.set(self.theme_mode);
+                if let Some(app_ctx) = ctx.app_context()
+                    && let Some(store) = app_ctx.service::<ConfigStore>()
+                    && let Ok(updated) = store.update_and_save(|cfg| {
+                        cfg.appearance.theme = self.theme_mode.config_value().to_string();
+                    })
+                {
+                    self.config = updated;
+                }
                 ctx.set_theme(self.theme_mode.to_theme(&self.config));
                 self.status_message =
                     SharedStr::from(format!("Theme switched to {}", self.theme_mode.label()));
@@ -2745,6 +2955,11 @@ impl Component for NyshApp {
             NyshMsg::Quit => {
                 if let Some(overlay_id) = self.quit_modal.take() {
                     ctx.overlays().close(overlay_id);
+                }
+                if let Some(app_ctx) = ctx.app_context()
+                    && let Some(tracker) = app_ctx.service::<CloneProgressTracker>()
+                {
+                    tracker.request_cancel();
                 }
                 self.status.should_quit.set(true);
                 ShouldRender::No
@@ -2782,11 +2997,20 @@ impl Component for NyshApp {
                 KeyHint::new("[d]", "Del"),
                 KeyHint::new("[q]", "Quit"),
             ],
-            NyshRoute::Create | NyshRoute::Import | NyshRoute::Clone | NyshRoute::Profile => vec![
+            NyshRoute::Create | NyshRoute::Import | NyshRoute::Profile => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
                 KeyHint::new("[Ctrl+S]", "Submit"),
                 KeyHint::new("[Esc]", "Cancel"),
                 KeyHint::new("[Ctrl+T]", "Theme"),
+            ],
+            NyshRoute::Clone if self.clone_in_progress => vec![
+                KeyHint::new("[Esc]", "Back"),
+                KeyHint::new("[Ctrl+C]", "Cancel & Quit"),
+            ],
+            NyshRoute::Clone => vec![
+                KeyHint::new("[Tab/↑↓]", "Field"),
+                KeyHint::new("[Ctrl+S/Enter]", "Clone"),
+                KeyHint::new("[Esc]", "Cancel"),
             ],
             NyshRoute::Inspect => vec![
                 KeyHint::new("[Esc/q]", "Back"),
@@ -2854,6 +3078,8 @@ pub struct NyshTuiDriver {
     /// Root [`NodeId`] of the mounted [`NyshApp`] component.
     pub root: NodeId,
     status: NyshAppStatus,
+    clone_tracker: Option<CloneProgressTracker>,
+    last_progress_rev: u64,
     keymap: Keymap<NyshShortcut>,
     renderer: RatatuiRenderer,
 }
@@ -2876,6 +3102,7 @@ impl NyshTuiDriver {
         if let Some(policy) = app_ctx.service::<CliPromptPolicy>() {
             policy.set_allowed(false);
         }
+        let clone_tracker = app_ctx.service::<CloneProgressTracker>().cloned();
         let initial_identities = app_ctx
             .service::<SshService>()
             .and_then(|svc| svc.list(None).ok())
@@ -2902,6 +3129,8 @@ impl NyshTuiDriver {
             runtime,
             root,
             status,
+            clone_tracker,
+            last_progress_rev: 0,
             keymap: build_keymap(),
             renderer: RatatuiRenderer::new(),
         };
@@ -2946,19 +3175,43 @@ impl NyshTuiDriver {
         self.ensure_focus();
     }
 
+    /// Polls live `git clone --progress` updates and pushes them to [`NyshApp`].
+    pub fn poll_clone_progress(&mut self) {
+        if let Some(tracker) = &self.clone_tracker {
+            let snap = tracker.snapshot();
+            if snap.revision != self.last_progress_rev || self.status.clone_in_progress() {
+                self.last_progress_rev = snap.revision;
+                self.send_msg(NyshMsg::CloneProgressTick(snap));
+            }
+        } else if self.status.clone_in_progress() {
+            self.send_msg(NyshMsg::CloneProgressTick(CloneProgressSnapshot::default()));
+        }
+    }
+
+    /// Cancels any active background clone child process so the binary exits cleanly.
+    pub fn cancel_background_jobs(&self) {
+        if let Some(tracker) = &self.clone_tracker {
+            tracker.request_cancel();
+        }
+    }
+
     /// Processes completed async `ctx.dispatch` messages and flushes reconciliation.
     pub fn drain_async(&mut self) -> usize {
         let processed = self.runtime.process_async_messages();
         self.runtime.flush();
+        self.poll_clone_progress();
         self.ensure_focus();
         processed
     }
 
     /// Yields on Tokio to allow spawned actions to complete, then drains async messages.
     pub async fn settle_async(&mut self) {
-        for _ in 0..10 {
+        for _ in 0..40 {
             tokio::task::yield_now().await;
             self.drain_async();
+            if self.status.clone_in_progress() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
         }
     }
 
@@ -2997,6 +3250,11 @@ impl NyshTuiDriver {
                 .resolve(KeyChord::from_key_event(key_ev), resolve_ctx)
                 .copied()
             {
+                if shortcut == NyshShortcut::ToggleTheme
+                    && (active_route == NyshRoute::Clone || self.status.clone_in_progress())
+                {
+                    return;
+                }
                 let msg = match shortcut {
                     NyshShortcut::OpenPalette => NyshMsg::OpenPalette,
                     NyshShortcut::CreateNew => NyshMsg::OpenCreateView,
@@ -3077,7 +3335,8 @@ pub async fn run_interactive_tui(
     let mut terminal = Terminal::new(backend)
         .map_err(|err| AppError::external(format!("failed to initialize terminal: {err}")))?;
 
-    let mut driver = NyshTuiDriver::new(launch.into_context(), config, ThemeMode::Nyverune);
+    let initial_theme = ThemeMode::from_config(&config);
+    let mut driver = NyshTuiDriver::new(launch.into_context(), config, initial_theme);
     driver.settle_async().await;
 
     while !driver.should_quit() {
@@ -3107,6 +3366,7 @@ pub async fn run_interactive_tui(
         }
     }
 
+    driver.cancel_background_jobs();
     guard
         .restore()
         .map_err(|err| AppError::external(format!("failed to restore terminal: {err}")))?;
