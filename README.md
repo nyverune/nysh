@@ -58,14 +58,15 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 - [x] Store a default SSH identity and per-identity Git authorship metadata (`git_name`, `git_email`) in `config.toml` (`nysh default`, `nysh profile` / `s`, `p`).
 - [x] Diagnose common Git remote and SSH authentication issues (`nysh diagnose` / `nysh doctor`, `--test-auth`, and live Repo view diagnostics).
 
-### v0.3 — CLI, Configuration & Polish
+### v0.3 — CLI, Configuration & Polish (Complete)
 
-- Provide CLI commands alongside the TUI.
-- Add a user-editable TOML configuration file.
-- Improve diagnostics and recovery guidance.
-- Add automated tests.
-- Improve documentation and installation instructions.
-- Prepare packaging and distribution.
+- [x] Provide complete headless CLI commands alongside the TUI (`list`, `create`, `import`, `pubkey`, `delete`, `test`, `inspect`, `config`, `default`, `profile`, `repo`, `assign`, `clone`, `diagnose`/`doctor`) with `table`, `json`, and `plain` output formats.
+- [x] Add a user-editable TOML configuration file (`config.toml`) with `[appearance]`, partial `[theme]` palette overrides, `[ssh]` defaults (`key_type`, `default_directory`, `default_identity`), `[identities.<alias>]`, `nysh config --init`/`--validate`, and `NYSH_CONFIG`/`NYSH_SSH_CONFIG` overrides.
+- [x] Improve diagnostics and recovery guidance (`nysh doctor` / `nysh diagnose` works both inside and outside Git repositories, checking prerequisites, `config.toml` syntax & references, `~/.ssh` permissions, duplicate `Host` aliases, `core.sshCommand` overrides, `pushurl` mismatches, and actionable SSH auth recovery commands).
+- [x] Add live `git clone --progress` streaming, duplicate-submit protection, and clean cancellation in the TUI.
+- [x] Add automated unit, CLI, compiled-binary subprocess, and TUI snapshot tests.
+- [x] Improve documentation, changelog, and installation instructions.
+- [x] Prepare crates.io, `cargo-binstall`, and multi-platform GitHub Releases packaging (`--locked` builds + SHA-256 checksums).
 
 ### Future Possibilities
 
@@ -75,6 +76,15 @@ Nysh aims to simplify these workflows without hiding how SSH and Git work.
 - Support for more advanced identity and repository management.
 
 ## Installation
+
+### Prerequisites
+
+Nysh delegates cryptographic and Git operations to your standard system tools:
+
+- **OpenSSH** (`ssh` and `ssh-keygen`)
+- **Git** (`git`)
+
+Run `nysh doctor` after installing to verify your environment, `~/.ssh` permissions, and configuration.
 
 ### From crates.io
 
@@ -90,27 +100,48 @@ Install the precompiled binary with [`cargo-binstall`](https://github.com/cargo-
 cargo binstall nysh
 ```
 
-Or download an archive directly from [GitHub Releases](https://github.com/nyverune/nysh/releases) (`x86_64`/`aarch64` Linux, Intel/Apple Silicon macOS, and `x86_64` Windows) and verify its SHA-256 hash against `checksums.txt`.
+Or download an archive directly from [GitHub Releases](https://github.com/nyverune/nysh/releases) (`x86_64`/`aarch64` Linux, Intel/Apple Silicon macOS, and `x86_64` Windows) and verify its SHA-256 hash against `checksums.txt`:
+
+```bash
+sha256sum -c checksums.txt --ignore-missing
+tar -xzf nysh-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+### From Source
+
+Requires Rust **1.85+** (Edition 2024):
+
+```bash
+git clone https://github.com/nyverune/nysh.git
+cd nysh/nysh
+cargo install --path . --locked
+```
 
 ## CLI & TUI
 
 Nysh is built on **[`nyrui`](https://github.com/nyverune/nyrui)** around a shared `#[action]` core powering two interfaces:
 
-The **headless CLI** (never enters raw terminal mode or allocates the TUI arena) is designed for scripting and automation:
+The **headless CLI** (never enters raw terminal mode or allocates the TUI arena) supports `--format table` (default), `--format json`, and `--format plain` for scripting and automation:
 
 ```bash
 nysh list --format table
 nysh list --host github --format json
 nysh create --alias github-work --host-name github.com --email dev@company.com --git-name "Nyverune Work" --git-email dev@company.com
 nysh import --alias github-personal --key-path ~/.ssh/id_ed25519 --host-name github.com --default
+nysh pubkey github-work --copy             # print public key & copy to clipboard
+nysh pubkey github-work --format plain     # output raw single-line .pub for shell piping
+nysh config --init                         # write a documented starter ~/.config/nysh/config.toml
+nysh config --theme light --key-type ed25519
+nysh config --validate                     # validate config.toml syntax & references (exits non-zero on issues)
 nysh default github-personal               # set default SSH identity in config.toml
 nysh profile github-work --git-name "Nyverune Work" --git-email dev@company.com
 nysh repo --format table                   # detect current Git repo, remotes, SSH alias & diagnostics
 nysh assign github-work                    # preview remote URL & local Git authorship changes
 nysh assign github-work --yes              # confirm and apply remote URL & local authorship update
 nysh clone git@github.com:org/repo.git     # clone using default_identity (or --identity <alias>) & set local Git author
-nysh diagnose --test-auth                  # diagnose Git remote, authorship, key health & live SSH auth
-nysh inspect --format table
+nysh doctor                                # run full env, config.toml, SSH health & Git repo diagnostics
+nysh diagnose --test-auth                  # include live `ssh -T` authentication check & recovery hints
+nysh inspect --format table                # inspect ~/.ssh/config, key health & untracked keys
 nysh test github-work
 nysh delete github-work                    # removes only ~/.ssh/config alias; preserves private keys
 ```
@@ -121,7 +152,21 @@ The **interactive TUI** launches when invoked with no subcommand:
 nysh
 ```
 
-Interactive shortcuts include `n` (new identity form with `FormState` validation), `i` (import existing private key), `g` (inspect current Git repository, diagnostics & confirmed remote assignment via `a`), `k` (identity-aware `git clone` with live SSH URL preview), `p` (edit per-identity Git authorship profile), `s` (set selected identity as default), `v` (inspect SSH config & untracked keys), `c` (copy public key), `t` (test SSH auth), `d` (focus-trapping delete confirmation modal), `Ctrl+P` (`CommandPalette`), `Ctrl+T` (toggle Nyverune / Light theme), and `q` (confirm exit).
+| Shortcut | View / Scope | Action |
+| --- | --- | --- |
+| `n` | Identities | Create a new SSH identity (uses `ssh.key_type` from `config.toml`) |
+| `i` | Identities | Import an existing private key (verifies Unix `0600` permissions) |
+| `g` | Identities | Inspect current Git repository, remotes & diagnostics (`a` to assign, `t` to test auth) |
+| `k` | Identities | Identity-aware `git clone` with live SSH URL preview & progress streaming |
+| `p` | Identities | Edit per-identity Git authorship profile (`git_name`, `git_email`) |
+| `s` | Identities | Set selected identity as default SSH identity |
+| `v` | Identities | Inspect `~/.ssh/config`, key health, untracked keys & `config.toml` status |
+| `c` | Identities | Copy selected public key to clipboard |
+| `t` | Identities | Test SSH authentication via `ssh -T` |
+| `d` | Identities | Remove SSH config alias (focus-trapping confirmation; preserves private key) |
+| `Ctrl+P` | Global | Open fuzzy `CommandPalette` |
+| `Ctrl+T` | Global | Toggle & persist Nyverune / Light theme |
+| `q` / `Ctrl+C` | Global | Confirm exit / immediate quit (cancels any active clone) |
 
 ## Example: Multiple GitHub Accounts
 
@@ -183,7 +228,7 @@ Nysh is built in Rust (Edition 2024) on top of [`nyrui`](https://crates.io/crate
 
 ## Configuration
 
-Nysh will have its own configuration, separate from the shared Nyverune theme:
+Nysh uses a user-editable TOML configuration file (generate a documented starter file with `nysh config --init` and verify it anytime with `nysh config --validate`):
 
 ```text
 ~/.config/nysh/
@@ -193,13 +238,20 @@ Nysh will have its own configuration, separate from the shared Nyverune theme:
 Example:
 
 ```toml
+ssh_config = "~/.ssh/config"
+
 [appearance]
-theme = "nyverune"
+theme = "nyverune" # "nyverune" (dark) or "light"
 
 [ssh]
 key_type = "ed25519"
 default_directory = "~/.ssh"
 default_identity = "github-personal"
+
+# Optional partial color overrides for the Nyverune palette:
+[theme]
+accent = "#A855F7"
+secondary = "#FF5CB8"
 
 [identities.github-personal]
 git_name = "Nyverune"
@@ -210,7 +262,19 @@ git_name = "Nyverune Work"
 git_email = "dev@company.com"
 ```
 
-The configuration schema may evolve during development. Nysh should work with sensible defaults when no configuration file exists.
+Nysh works with sensible defaults when no configuration file exists. For scripting or isolated environments, you can override file paths via environment variables:
+
+- `NYSH_CONFIG`: custom path to `config.toml`
+- `NYSH_SSH_CONFIG`: custom path to OpenSSH `config`
+
+## Diagnostics & Troubleshooting
+
+Run `nysh doctor` (alias for `nysh diagnose`) anywhere — inside or outside a Git repository — to inspect your setup and get copy-pasteable recovery commands:
+
+- **Prerequisites**: checks `git`, `ssh`, and `ssh-keygen` availability in `PATH`.
+- **Configuration**: detects `config.toml` TOML syntax errors, unsupported `theme` or `key_type` values, stale `default_identity` references, and orphaned `[identities.<alias>]` sections.
+- **SSH Health**: checks `~/.ssh` (`0700`) and `~/.ssh/config` (`0600`) permissions, duplicate `Host` aliases, missing keys or `.pub` files, insecure private key permissions, missing `IdentitiesOnly yes`, and untracked keys.
+- **Git Repository**: checks HTTPS vs SSH remotes, unmatched raw hosts, `core.sshCommand` overrides, `remote.<name>.pushurl` mismatches, local Git authorship mismatches, and (with `--test-auth`) live `ssh -T` handshakes with targeted recovery hints.
 
 ## Security Principles
 

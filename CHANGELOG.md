@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to **Nysh** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.0] — 2026-12-18
+
+### Added
+- **User-editable TOML configuration management (`nysh config`)**:
+  - Added `[appearance]` section (`theme = "nyverune"` or `"light"`) loaded on TUI startup and persisted when toggling themes (`Ctrl+T`).
+  - Supported partial `[theme]` color overrides so individual hex colors can be customized without redefining the entire palette.
+  - Added `nysh config --init` (writes a documented starter `config.toml`), `--force`, `--validate` (exits non-zero on syntax or semantic issues), `--theme`, `--key-type`, `--ssh-dir`, and `--ssh-config`.
+  - Added `NYSH_CONFIG` and `NYSH_SSH_CONFIG` environment variable overrides for scripting, testing, and custom environments.
+  - Wired `[ssh].key_type` as the default algorithm for `nysh create` and the interactive Create Identity form.
+- **Public key CLI command (`nysh pubkey <alias> [--copy]`)**:
+  - Prints an identity's public key, fingerprint, and key path in `table`, `json`, or raw single-line `plain` format (suitable for shell pipelines), with optional `--copy` clipboard support.
+- **Full-stack diagnostics and recovery guidance (`nysh diagnose` / `nysh doctor`)**:
+  - Works both inside and outside a Git repository by checking external prerequisites (`git`, `ssh`, `ssh-keygen`), `config.toml` syntax and semantic references (stale `default_identity`, orphaned profiles, invalid theme/key type/email), `~/.ssh` directory and config permissions, duplicate `Host` aliases, per-key health, and untracked keys.
+  - Added Git repository checks for conflicting `core.sshCommand` overrides and mismatched `remote.<name>.pushurl` settings.
+  - Added tailored, actionable recovery commands for common SSH authentication errors (`Permission denied`, `Host key verification failed`, bad permissions, DNS failures, and port 22 timeouts), surfaced in both CLI and TUI Repo views.
+- **Live `git clone --progress` tracking and cancellation**:
+  - Added `CloneProgressTracker` for streaming live `git clone --progress` output in the TUI Clone view, preventing duplicate concurrent clone submissions, and cleanly cancelling in-flight clones on exit.
+- **Expanded automated test suite & release packaging**:
+  - Added unit tests for TOML config parsing, partial theme overrides, and starter config round-trips.
+  - Added end-to-end integration and compiled-binary subprocess tests for `config`, `pubkey`, `doctor`, recovery hints, clone progress tracking, and TUI configuration persistence.
+  - Included `CHANGELOG.md` and reproducible `--locked` release builds in GitHub Releases packaging.
+
+## [0.2.1] — 2026-12-16
+
+### Added
+- Interactive CLI prompts for choosing a default SSH identity, missing Git authorship, and `nysh assign` confirmation.
+- Fallback Git authorship derivation from `.pub` key comments and automatic identity detection from SSH URLs containing a configured alias.
+- Positional `<DIR>` destination support on `nysh clone <url> <dir>` and Git authorship fields in the TUI Clone view.
+
+## [0.2.0] — 2026-12-16
+
+### Added
+- Git repository integration (`nysh repo`, `nysh assign`, `nysh clone`, `nysh diagnose`).
+- Persistent `config.toml` storing `ssh.default_identity` and per-identity Git commit authorship profiles (`nysh default`, `nysh profile`).
+- Interactive TUI views for Git repository inspection, identity-aware cloning with live rewritten URL preview, profile editing, and focus-trapping remote update confirmation modals.
+
+## [0.1.0] — 2026-12-15
+
+### Added
+- Initial dual-interface CLI + TUI SSH identity manager built on `nyrui`.
+- OpenSSH `~/.ssh/config` parsing, Ed25519/RSA/ECDSA/FIDO/PQ key generation (`nysh create`), safe existing-key import (`nysh import`), SSH config & untracked key inspection (`nysh inspect`), SSH authentication testing (`nysh test`), public key clipboard copy, and safe alias removal preserving private keys (`nysh delete`).
