@@ -13,8 +13,9 @@ use nysh::config::{
     AppConfig, ConfigStore, ENV_CONFIG_PATH, ENV_SSH_CONFIG_PATH, load_config_from, save_config,
 };
 use nysh::domain::{
-    AuthStatus, SshService, classify_ssh_auth_output, find_duplicate_host_aliases,
-    parse_ssh_config, recovery_hint_for_auth_failure, remove_host_block,
+    AuthStatus, SshService, classify_ssh_auth_output, ensure_identities_only_in_config,
+    find_duplicate_host_aliases, parse_ssh_config, recovery_hint_for_auth_failure,
+    remove_host_block, suggest_alias_from_key_path,
 };
 use nysh::git::{
     CloneProgressTracker, GitService, RemoteProtocol, detect_identity_from_url,
@@ -264,7 +265,25 @@ fn classifies_github_and_gitlab_ssh_auth_responses() {
     );
     assert_eq!(
         classify_ssh_auth_output("Welcome to GitLab, @nyverune!", true),
+        AuthStatus::Authenticated(String::from("@nyverune"))
+    );
+    assert_eq!(
+        classify_ssh_auth_output("Welcome to GitLab!", true),
         AuthStatus::Authenticated(String::from("gitlab"))
+    );
+    assert_eq!(
+        classify_ssh_auth_output(
+            "Hi there, nyverune! You've successfully authenticated with the key named laptop, but Forgejo does not provide shell access.",
+            false
+        ),
+        AuthStatus::Authenticated(String::from("nyverune"))
+    );
+    assert_eq!(
+        classify_ssh_auth_output(
+            "authenticated via ssh key. You can use git to connect to Bitbucket.",
+            true
+        ),
+        AuthStatus::Authenticated(String::from("bitbucket"))
     );
     assert_eq!(
         classify_ssh_auth_output("git@github.com: Permission denied (publickey).", false),
@@ -489,7 +508,7 @@ fn compiled_nysh_binary_help_runs_headlessly() {
         .expect("spawn nysh --version");
     assert!(ver_output.status.success());
     let ver_stdout = String::from_utf8_lossy(&ver_output.stdout);
-    assert!(ver_stdout.contains("0.3.0"), "version:\n{ver_stdout}");
+    assert!(ver_stdout.contains("0.3.1"), "version:\n{ver_stdout}");
 }
 
 #[tokio::test]
@@ -682,7 +701,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("v0.3.0"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("v0.3.1"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
     assert!(
@@ -712,7 +731,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         "top outer margin should be blank:\n{snapshot}"
     );
     assert!(
-        lines[1].contains("Nysh") && lines[1].contains("v0.3.0"),
+        lines[1].contains("Nysh") && lines[1].contains("v0.3.1"),
         "main panel top border should carry title and version:\n{snapshot}"
     );
     let bottom_hints_row = lines[lines.len() - 3];
@@ -2463,5 +2482,330 @@ async fn tui_loads_initial_theme_and_default_key_type_from_config_and_persists_t
     assert!(
         create_snap.contains("ecdsa"),
         "expected default key_type `ecdsa` in create form:\n{create_snap}"
+    );
+}
+
+#[tokio::test]
+async fn cli_doctor_fix_auto_remediates_permissions_identities_only_and_stale_config() {
+    let env = TempSshEnv::new("cli_doctor_fix");
+
+    // Generate a real unencrypted key pair via `nysh create`
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(cfg.clone(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "create",
+                "--alias",
+                "github-fixme",
+                "--email",
+                "fix@nyverune.dev",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    let key_path = env.dir.join("id_ed25519_github-fixme");
+    let pub_path = env.dir.join("id_ed25519_github-fixme.pub");
+
+    // Introduce multiple mechanical issues:
+    // 1) Remove `IdentitiesOnly yes` from ~/.ssh/config
+    let ssh_cfg_path = env.dir.join("config");
+    let raw_ssh = fs::read_to_string(&ssh_cfg_path).expect("read ssh config");
+    let stripped_ssh: String = raw_ssh
+        .lines()
+        .filter(|l| !l.contains("IdentitiesOnly"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&ssh_cfg_path, stripped_ssh).expect("write stripped ssh config");
+
+    // 2) Delete `.pub` file
+    fs::remove_file(&pub_path).expect("remove pub file");
+
+    // 3) Open key permissions on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))
+            .expect("set open key permissions");
+    }
+
+    // 4) Stale default_identity + orphaned profile in config.toml
+    cfg.set_default_identity(Some(String::from("deleted-alias")));
+    cfg.upsert_identity_profile(
+        "ghost-alias",
+        Some(String::from("Ghost")),
+        Some(String::from("ghost@example.com")),
+    );
+    save_config(&cfg).expect("save dirty config");
+
+    let non_repo = env.dir.join("outside");
+    fs::create_dir_all(&non_repo).expect("create outside dir");
+    let git = GitService::with_working_dir(&non_repo);
+
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git)
+        .run_with_args_and_io(
+            ["nysh", "--format", "json", "doctor", "--fix"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("applied_fixes"), "json:\n{json}");
+    assert!(json.contains("IdentitiesOnly yes"), "json:\n{json}");
+    assert!(pub_path.exists(), "missing .pub should be regenerated");
+
+    let fixed_ssh = fs::read_to_string(&ssh_cfg_path).expect("read fixed ssh config");
+    assert!(fixed_ssh.contains("IdentitiesOnly yes"));
+
+    let reloaded = load_config_from(&cfg_path);
+    assert_eq!(reloaded.default_identity(), None);
+    assert!(reloaded.identity_profile("ghost-alias").is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Verify helper preserves Host * blocks untouched
+    let sample = "Host *\n    AddKeysToAgent yes\n\nHost work\n    HostName github.com\n    IdentityFile ~/.ssh/id_work\n";
+    let (updated, modified) = ensure_identities_only_in_config(sample);
+    assert_eq!(modified, vec![String::from("work")]);
+    assert!(updated.contains("Host *\n    AddKeysToAgent yes"));
+    assert!(updated.contains("IdentityFile ~/.ssh/id_work\n    IdentitiesOnly yes"));
+}
+
+#[tokio::test]
+async fn cli_import_fix_permissions_port_and_fuzzy_missing_alias_suggestions() {
+    let env = TempSshEnv::new("cli_import_port_fuzzy");
+    let open_key = env.write_untracked_key("id_ed25519_firewall", 0o644);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "json",
+                "import",
+                "--alias",
+                "github-443",
+                "--host-name",
+                "ssh.github.com",
+                "--port",
+                "443",
+                "--key-path",
+                open_key.to_str().expect("utf8"),
+                "--fix-permissions",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("\"port\": 443"), "json:\n{json}");
+    assert!(
+        json.contains("\"host_name\": \"ssh.github.com\""),
+        "json:\n{json}"
+    );
+
+    // Typo in alias triggers a friendly "Did you mean `github-443`?" suggestion
+    stdout.clear();
+    stderr.clear();
+    let code = build_application(env.config(), env.service())
+        .run_with_args_and_io(
+            ["nysh", "pubkey", "github-44"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::from(2));
+    let err_out = String::from_utf8_lossy(&stderr);
+    assert!(
+        err_out.contains("Did you mean `github-443`"),
+        "expected fuzzy suggestion:\n{err_out}"
+    );
+}
+
+#[tokio::test]
+async fn cli_assign_uses_default_identity_and_reports_noop_when_already_assigned() {
+    let env = TempSshEnv::new("cli_assign_default_noop");
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAssignDefault dev@company.com",
+    );
+    let repo_dir = env.init_git_repo("app", Some("https://github.com/nyverune/app.git"));
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.set_default_identity(Some(String::from("github-work")));
+    cfg.upsert_identity_profile(
+        "github-work",
+        Some(String::from("Work Dev")),
+        Some(String::from("dev@company.com")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let git = GitService::with_working_dir(&repo_dir);
+
+    // Omitting `<alias>` uses `default_identity` automatically
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(cfg.clone(), env.service(), git.clone())
+        .run_with_args_and_io(["nysh", "assign", "--yes"], false, &mut stdout, &mut stderr)
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-work:nyverune/app.git"
+    );
+
+    // Running `nysh assign github-work` again reports no-op cleanly
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), git)
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "assign", "github-work"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let table = String::from_utf8_lossy(&stdout);
+    assert!(
+        table.contains("no changes needed"),
+        "expected no-op message:\n{table}"
+    );
+}
+
+#[tokio::test]
+async fn tui_onboarding_live_filter_help_modal_and_one_key_inspect_adopt() {
+    assert_eq!(
+        suggest_alias_from_key_path("/home/u/.ssh/id_ed25519_client"),
+        "github-client"
+    );
+    assert_eq!(
+        suggest_alias_from_key_path("~/.ssh/id_ed25519"),
+        "github-personal"
+    );
+
+    // 1. Onboarding empty state & `?` Help modal
+    let empty_env = TempSshEnv::new("tui_onboarding");
+    let untracked = empty_env.write_untracked_key("id_ed25519_client", 0o600);
+    let empty_ctx = Arc::new(AppContext::new().with_service(empty_env.service()));
+    let mut empty_driver = NyshTuiDriver::new(empty_ctx, empty_env.config(), ThemeMode::Nyverune);
+    empty_driver.settle_async().await;
+
+    let empty_snap = empty_driver.render_snapshot(100, 24).expect("empty snap");
+    assert!(
+        empty_snap.contains("Welcome to Nysh"),
+        "expected onboarding welcome:\n{empty_snap}"
+    );
+
+    // `?` opens help modal, `Esc` closes it
+    empty_driver.dispatch_event(&key(KeyCode::Char('?')));
+    assert_eq!(empty_driver.runtime.overlays.len(), 1);
+    let help_snap = empty_driver.render_snapshot(100, 24).expect("help snap");
+    assert!(
+        help_snap.contains("Nysh Quick Guide"),
+        "expected help modal:\n{help_snap}"
+    );
+    empty_driver.dispatch_event(&key(KeyCode::Esc));
+    assert!(empty_driver.runtime.overlays.is_empty());
+
+    // 2. One-key adopt from Inspect view (`v` -> `Enter` -> pre-filled Import form -> `Ctrl+S`)
+    empty_driver.dispatch_event(&key(KeyCode::Char('v')));
+    empty_driver.settle_async().await;
+    assert_eq!(empty_driver.current_route(), NyshRoute::Inspect);
+
+    empty_driver.dispatch_event(&key(KeyCode::Enter));
+    assert_eq!(empty_driver.current_route(), NyshRoute::Import);
+    let adopt_snap = empty_driver.render_snapshot(100, 24).expect("adopt snap");
+    assert!(
+        adopt_snap.contains("github-client"),
+        "expected suggested alias pre-filled:\n{adopt_snap}"
+    );
+    empty_driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    empty_driver.settle_async().await;
+    assert_eq!(empty_driver.current_route(), NyshRoute::Identities);
+    let imported = empty_env.service().list(None).expect("list after adopt");
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].alias, "github-client");
+    assert_eq!(imported[0].key_path, untracked.to_string_lossy());
+
+    // 3. Live filter (`/`) on Identities view
+    let env = TempSshEnv::new("tui_filter");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWork work@company.com",
+    );
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    driver.dispatch_event(&key(KeyCode::Char('/')));
+    for ch in "work".chars() {
+        driver.dispatch_event(&key(KeyCode::Char(ch)));
+    }
+    let filtered_snap = driver.render_snapshot(100, 24).expect("filtered snap");
+    assert!(
+        filtered_snap.contains("1/2 keys"),
+        "expected 1/2 keys filtered:\n{filtered_snap}"
+    );
+    assert!(
+        filtered_snap.contains("github-work") && !filtered_snap.contains("github-personal"),
+        "expected only github-work:\n{filtered_snap}"
+    );
+
+    // Commit filter (`Enter`) keeps filtered view, `Esc` clears filter back to 2 keys
+    driver.dispatch_event(&key(KeyCode::Enter));
+    let committed = driver.render_snapshot(100, 24).expect("committed snap");
+    assert!(
+        committed.contains("Filter active: `work`"),
+        "expected active filter banner:\n{committed}"
+    );
+    driver.dispatch_event(&key(KeyCode::Esc));
+    let cleared = driver.render_snapshot(100, 24).expect("cleared snap");
+    assert!(
+        cleared.contains("2 keys"),
+        "expected cleared filter showing 2 keys:\n{cleared}"
     );
 }
