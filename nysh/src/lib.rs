@@ -9,6 +9,7 @@ pub mod actions;
 pub mod config;
 pub mod diagnostics;
 pub mod domain;
+pub mod fingerprint;
 pub mod git;
 pub mod prompt;
 pub mod tui;
