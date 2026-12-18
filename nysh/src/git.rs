@@ -2,7 +2,9 @@
 //! cloning, local Git authorship configuration, and repository/SSH diagnostics for **Nysh**.
 
 use crate::config::AppConfig;
-use crate::domain::{AuthStatus, SshIdentity, SshService, recovery_hint_for_auth_failure};
+use crate::domain::{
+    AuthStatus, SshIdentity, SshService, format_missing_alias_error, recovery_hint_for_auth_failure,
+};
 use nyrui::prelude::*;
 use serde::Serialize;
 use std::fmt;
@@ -477,10 +479,18 @@ impl CliOutput for RepoAssignmentPlan {
             )?;
         }
         if !self.applied {
-            writeln!(
-                writer,
-                "\nPreview only — re-run with `--yes` to apply these changes."
-            )?;
+            if !self.url_changed && !self.authorship_changed {
+                writeln!(
+                    writer,
+                    "\nAlready associated with `{}` — no changes needed.",
+                    self.identity_alias
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "\nPreview only — re-run with `--yes` to apply these changes."
+                )?;
+            }
         }
         Ok(())
     }
@@ -1134,10 +1144,11 @@ impl GitService {
     ) -> Result<RepoAssignmentPlan, AppError> {
         let repo_root = self.detect_repo_root(path)?;
         let identities = ssh.list(None)?;
-        let Some(identity) = identities.into_iter().find(|id| id.alias == alias) else {
-            return Err(AppError::not_found(format!(
-                "SSH host alias `{alias}` not found in {}",
-                ssh.config_path().display()
+        let Some(identity) = identities.iter().find(|id| id.alias == alias).cloned() else {
+            return Err(AppError::not_found(format_missing_alias_error(
+                alias,
+                ssh.config_path(),
+                &identities,
             )));
         };
 
@@ -1314,10 +1325,15 @@ impl GitService {
             },
         };
 
-        let Some(selected) = identities.into_iter().find(|id| id.alias == resolved_alias) else {
-            return Err(AppError::not_found(format!(
-                "SSH host alias `{resolved_alias}` not found in {}",
-                ssh.config_path().display()
+        let Some(selected) = identities
+            .iter()
+            .find(|id| id.alias == resolved_alias)
+            .cloned()
+        else {
+            return Err(AppError::not_found(format_missing_alias_error(
+                &resolved_alias,
+                ssh.config_path(),
+                &identities,
             )));
         };
 

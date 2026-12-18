@@ -1,18 +1,19 @@
 //! End-to-end environment, configuration, SSH, and Git repository diagnostics (`nysh diagnose`
 //! / `nysh doctor`) with actionable recovery guidance for **Nysh**.
 
-use crate::config::{AppConfig, parse_config_str};
+use crate::config::{AppConfig, ConfigStore, parse_config_str, write_starter_config};
 use crate::domain::{
     Algorithm, SshService, check_ssh_config_permissions, check_ssh_dir_permissions,
-    find_duplicate_host_aliases,
+    ensure_identities_only_in_config, find_duplicate_host_aliases, fix_private_key_permissions,
+    fix_ssh_dir_permissions,
 };
 use crate::git::{DiagnosticSeverity, GitRepoInspection, GitService, RepoDiagnostic};
 use nyrui::prelude::*;
 use serde::Serialize;
 use std::fs;
 use std::io;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Aggregate counts of diagnostic severities in a [`DoctorReport`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -74,6 +75,9 @@ pub struct DoctorReport {
     pub repo: Option<GitRepoInspection>,
     /// Full ordered list of environment, configuration, SSH, and repository diagnostics.
     pub diagnostics: Vec<RepoDiagnostic>,
+    /// Safe hygiene fixes automatically applied when `--fix` was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_fixes: Vec<String>,
     /// Severity counts across all diagnostics.
     pub summary: DiagnosticSummary,
 }
@@ -127,8 +131,19 @@ impl CliOutput for DoctorReport {
             }
         }
 
+        if !self.applied_fixes.is_empty() {
+            writeln!(writer)?;
+            writeln!(writer, "APPLIED FIXES ({})", self.applied_fixes.len())?;
+            for fix in &self.applied_fixes {
+                writeln!(writer, "  [fixed] {fix}")?;
+            }
+        }
+
         writeln!(writer)?;
         writeln!(writer, "DIAGNOSTICS ({})", self.diagnostics.len())?;
+        for fix in &self.applied_fixes {
+            writeln!(writer, "fixed\t{fix}")?;
+        }
         for diag in &self.diagnostics {
             writeln!(
                 writer,
@@ -164,6 +179,9 @@ impl CliOutput for DoctorReport {
                     remote.url
                 )?;
             }
+        }
+        for fix in &self.applied_fixes {
+            writeln!(writer, "fixed\t{fix}")?;
         }
         for diag in &self.diagnostics {
             writeln!(
@@ -557,6 +575,164 @@ pub fn run_doctor(
         tools,
         repo,
         diagnostics,
+        applied_fixes: Vec::new(),
         summary,
     })
+}
+
+/// Applies safe, non-destructive hygiene fixes (Unix `0700`/`0600` permissions, missing
+/// `IdentitiesOnly yes`, regenerating missing `.pub` files for unencrypted keys, initializing
+/// `config.toml`, and clearing stale `default_identity` / orphaned profiles) and returns a
+/// freshly verified [`DoctorReport`].
+pub fn run_doctor_with_fixes(
+    git: &GitService,
+    path: Option<&Path>,
+    ssh: &SshService,
+    store: Option<&ConfigStore>,
+    config: &AppConfig,
+    test_auth: bool,
+) -> Result<DoctorReport, AppError> {
+    let mut applied_fixes = Vec::new();
+
+    // 1. Fix ~/.ssh directory permissions (0700)
+    if check_ssh_dir_permissions(ssh.ssh_dir()).is_some()
+        && fix_ssh_dir_permissions(ssh.ssh_dir()).is_ok()
+    {
+        applied_fixes.push(format!(
+            "Tightened SSH directory permissions to 0700 on `{}`.",
+            ssh.ssh_dir().display()
+        ));
+    }
+
+    // 2. Fix ~/.ssh/config permissions (0600)
+    if check_ssh_config_permissions(ssh.config_path()).is_some()
+        && fix_private_key_permissions(ssh.config_path()).is_ok()
+    {
+        applied_fixes.push(format!(
+            "Tightened SSH config permissions to 0600 on `{}`.",
+            ssh.config_path().display()
+        ));
+    }
+
+    // 3. Add missing `IdentitiesOnly yes` to concrete Host blocks in ~/.ssh/config
+    if let Ok(raw_ssh_cfg) = fs::read_to_string(ssh.config_path()) {
+        let (updated_cfg, modified_aliases) = ensure_identities_only_in_config(&raw_ssh_cfg);
+        if !modified_aliases.is_empty() && fs::write(ssh.config_path(), updated_cfg).is_ok() {
+            let _ = fix_private_key_permissions(ssh.config_path());
+            applied_fixes.push(format!(
+                "Added `IdentitiesOnly yes` to SSH host block(s): {}.",
+                modified_aliases.join(", ")
+            ));
+        }
+    }
+
+    // 4. Fix private key permissions (0600) and regenerate missing `.pub` for unencrypted keys
+    if let Ok(ssh_inspection) = ssh.inspect() {
+        for health in &ssh_inspection.identities {
+            if health.key_path.trim().is_empty() {
+                continue;
+            }
+            let expanded = expand_key_path(&health.key_path, ssh.ssh_dir());
+            if health.private_key_exists
+                && !health.permissions_safe
+                && fix_private_key_permissions(&expanded).is_ok()
+            {
+                applied_fixes.push(format!(
+                    "Tightened private key permissions to 0600 for `{}` (`{}`).",
+                    health.alias,
+                    expanded.display()
+                ));
+            }
+            if health.private_key_exists && !health.public_key_exists {
+                let pub_path = PathBuf::from(format!("{}.pub", expanded.display()));
+                if let Some(key_str) = expanded.to_str()
+                    && let Ok(output) = Command::new("ssh-keygen")
+                        .args(["-y", "-P", "", "-f", key_str])
+                        .stdin(Stdio::null())
+                        .output()
+                    && output.status.success()
+                {
+                    let pub_text = String::from_utf8_lossy(&output.stdout);
+                    if !pub_text.trim().is_empty()
+                        && fs::write(&pub_path, pub_text.as_ref()).is_ok()
+                    {
+                        applied_fixes.push(format!(
+                            "Regenerated missing public key `{}` for `{}`.",
+                            pub_path.display(),
+                            health.alias
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Initialize missing config.toml or clean stale default_identity / orphaned profiles
+    let known_aliases: Vec<String> = ssh
+        .list(None)?
+        .into_iter()
+        .map(|identity| identity.alias)
+        .collect();
+
+    let mut effective_config = config.clone();
+    if !config.config_path.exists() {
+        if write_starter_config(config, false).is_ok() {
+            applied_fixes.push(format!(
+                "Initialized starter configuration at `{}`.",
+                config.config_path.display()
+            ));
+        }
+    } else if let Some(cfg_store) = store {
+        let stale_default = effective_config
+            .default_identity()
+            .filter(|def| !known_aliases.iter().any(|known| known == def))
+            .map(ToOwned::to_owned);
+        let orphaned: Vec<String> = effective_config
+            .identities
+            .keys()
+            .filter(|alias| !known_aliases.iter().any(|known| known == *alias))
+            .cloned()
+            .collect();
+
+        if stale_default.is_some() || !orphaned.is_empty() {
+            effective_config = cfg_store.update_and_save(|cfg| {
+                if stale_default.is_some() {
+                    cfg.set_default_identity(None);
+                }
+                for alias in &orphaned {
+                    cfg.identities.remove(alias);
+                }
+            })?;
+            if let Some(stale) = stale_default {
+                applied_fixes.push(format!(
+                    "Cleared stale `ssh.default_identity` (`{stale}`) from config.toml."
+                ));
+            }
+            if !orphaned.is_empty() {
+                applied_fixes.push(format!(
+                    "Removed orphaned profile(s) from config.toml: {}.",
+                    orphaned.join(", ")
+                ));
+            }
+        }
+    }
+
+    let mut report = run_doctor(git, path, ssh, &effective_config, test_auth)?;
+    report.applied_fixes = applied_fixes;
+    Ok(report)
+}
+
+fn expand_key_path(raw: &str, ssh_dir: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_prefix("~/")
+        && let Some(home_dir) = home::home_dir()
+    {
+        return home_dir.join(stripped);
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_relative() && !trimmed.is_empty() {
+        ssh_dir.join(p)
+    } else {
+        p
+    }
 }
