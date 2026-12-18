@@ -1,7 +1,13 @@
 //! **Nysh** — Dual-interface (TUI + CLI) SSH identity & Git repository manager built with [`nyrui`].
+//!
+//! Both the headless CLI subcommands (`list`, `create`, `import`, `pubkey`, `delete`, `test`,
+//! `inspect`, `config`, `default`, `profile`, `repo`, `assign`, `clone`, `diagnose`/`doctor`)
+//! and the interactive TUI dispatch the exact same validated `#[action]` definitions against
+//! [`domain::SshService`], [`git::GitService`], and [`config::ConfigStore`].
 
 pub mod actions;
 pub mod config;
+pub mod diagnostics;
 pub mod domain;
 pub mod git;
 pub mod prompt;
@@ -9,12 +15,12 @@ pub mod tui;
 
 use crate::actions::{
     AssignRepoIdentity, CloneRepo, ConfigureIdentityProfile, CreateIdentity, DeleteIdentity,
-    DiagnoseRepo, ImportIdentity, InspectGitRepo, InspectSshConfig, ListIdentities,
-    SetDefaultIdentity, TestIdentity,
+    DiagnoseRepo, ImportIdentity, InspectGitRepo, InspectSshConfig, ListIdentities, ManageConfig,
+    PubkeyIdentity, SetDefaultIdentity, TestIdentity,
 };
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::SshService;
-use crate::git::GitService;
+use crate::git::{CloneProgressTracker, GitService};
 use crate::prompt::CliPromptPolicy;
 use nyrui::prelude::*;
 
@@ -50,6 +56,7 @@ pub fn build_application_with_policy(
         .with_service(service)
         .with_service(config_store)
         .with_service(git)
+        .with_service(CloneProgressTracker::new())
         .with_service(prompt_policy);
 
     Application::new("nysh", ctx)
@@ -58,9 +65,11 @@ pub fn build_application_with_policy(
         .register_cli_action::<ListIdentities>()
         .register_cli_action::<CreateIdentity>()
         .register_cli_action::<ImportIdentity>()
+        .register_cli_action::<PubkeyIdentity>()
         .register_cli_action::<DeleteIdentity>()
         .register_cli_action::<TestIdentity>()
         .register_cli_action::<InspectSshConfig>()
+        .register_cli_action::<ManageConfig>()
         .register_cli_action::<SetDefaultIdentity>()
         .register_cli_action::<ConfigureIdentityProfile>()
         .register_cli_action::<InspectGitRepo>()

@@ -8,6 +8,6 @@ use std::process::ExitCode;
 #[tokio::main]
 async fn main() -> ExitCode {
     let config = load_config();
-    let service = SshService::from_config_path(&config.ssh_config);
+    let service = SshService::from_app_config(&config);
     build_application(config, service).run().await
 }

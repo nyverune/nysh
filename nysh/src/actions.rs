@@ -5,15 +5,16 @@
 //! `nysh default`, `nysh profile`, `nysh repo`, `nysh assign`, `nysh clone`, `nysh diagnose`)
 //! or interactively via `ComponentContext::dispatch` from the TUI.
 
-use crate::config::{AppConfig, ConfigStore};
+use crate::config::{AppConfig, ConfigStore, ConfigView, write_starter_config};
+use crate::diagnostics::{DoctorReport, run_doctor, validate_config_diagnostics};
 use crate::domain::{
     Algorithm, AuthCheckResult, CreateIdentityRequest, DefaultIdentityInfo, IdentityList,
-    IdentityProfileInfo, ImportIdentityRequest, RemovedIdentity, SshIdentity, SshInspection,
-    SshService,
+    IdentityProfileInfo, ImportIdentityRequest, PublicKeyInfo, RemovedIdentity, SshIdentity,
+    SshInspection, SshService,
 };
 use crate::git::{
-    CloneRepoResult, GitRepoInspection, GitService, RemoteProtocol, RepoAssignmentPlan,
-    detect_identity_from_url, parse_remote_url,
+    CloneProgressTracker, CloneRepoResult, DiagnosticSeverity, GitRepoInspection, GitService,
+    RemoteProtocol, RepoAssignmentPlan, detect_identity_from_url, parse_remote_url,
 };
 use crate::prompt::{
     CliPromptPolicy, interactive_confirm_assign, interactive_missing_authorship,
@@ -85,11 +86,14 @@ pub fn validate_create_identity(input: &CreateIdentityInput) -> Result<(), Valid
         errors.add("email", "Email must look like user@domain");
     }
 
-    if Algorithm::parse_user_name(&input.algorithm).is_err() {
-        errors.add(
-            "algorithm",
-            "Algorithm must be ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, or mldsa44-ed25519",
-        );
+    if let Some(raw_algo) = input.algorithm.as_deref() {
+        let trimmed = raw_algo.trim();
+        if !trimmed.is_empty() && Algorithm::parse_user_name(trimmed).is_err() {
+            errors.add(
+                "algorithm",
+                "Algorithm must be ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, or mldsa44-ed25519",
+            );
+        }
     }
 
     validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
@@ -136,6 +140,46 @@ pub fn validate_test_identity(input: &TestIdentityInput) -> Result<(), Validatio
     let mut errors = ValidationErrors::new();
     if input.alias.trim().is_empty() {
         errors.add("alias", "SSH host alias is required");
+    }
+    errors.into_result()
+}
+
+/// Validates that a non-empty SSH alias was provided to `pubkey_identity`.
+pub fn validate_pubkey_identity(input: &PubkeyIdentityInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    if input.alias.trim().is_empty() {
+        errors.add("alias", "SSH host alias is required");
+    }
+    errors.into_result()
+}
+
+/// Validates [`ManageConfigInput`].
+pub fn validate_manage_config(input: &ManageConfigInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    if let Some(theme) = &input.theme {
+        let trimmed = theme.trim().to_ascii_lowercase();
+        if !matches!(trimmed.as_str(), "nyverune" | "light") {
+            errors.add("theme", "Theme must be `nyverune` or `light`");
+        }
+    }
+    if let Some(key_type) = &input.key_type {
+        let trimmed = key_type.trim();
+        if trimmed.is_empty() || Algorithm::parse_user_name(trimmed).is_err() {
+            errors.add(
+                "key_type",
+                "Key type must be ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, or mldsa44-ed25519",
+            );
+        }
+    }
+    if let Some(ssh_dir) = &input.ssh_dir
+        && ssh_dir.trim().is_empty()
+    {
+        errors.add("ssh_dir", "SSH directory path cannot be empty");
+    }
+    if let Some(ssh_config) = &input.ssh_config
+        && ssh_config.trim().is_empty()
+    {
+        errors.add("ssh_config", "SSH config path cannot be empty");
     }
     errors.into_result()
 }
@@ -261,9 +305,9 @@ pub async fn create_identity(
     /// Account email embedded in the SSH key comment
     #[arg(long, short)]
     email: String,
-    /// SSH key algorithm (ed25519, rsa, ecdsa, ed25519-sk, ecdsa-sk, mldsa44-ed25519)
-    #[arg(long, short, default_value = "ed25519")]
-    algorithm: String,
+    /// SSH key algorithm (defaults to `ssh.key_type` in `config.toml`, e.g. ed25519)
+    #[arg(long, short)]
+    algorithm: Option<String>,
     /// Optional key passphrase (empty for none)
     #[arg(long, default_value = "")]
     passphrase: String,
@@ -278,7 +322,20 @@ pub async fn create_identity(
     default: bool,
 ) -> Result<SshIdentity, AppError> {
     let service = ctx.require_service::<SshService>()?;
-    let parsed_algo = Algorithm::parse_user_name(&algorithm)?;
+    let config = load_config_snapshot(ctx)?;
+    let chosen_algo = algorithm
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let cfg_algo = config.ssh.key_type.trim();
+            if cfg_algo.is_empty() {
+                "ed25519"
+            } else {
+                cfg_algo
+            }
+        });
+    let parsed_algo = Algorithm::parse_user_name(chosen_algo)?;
     let trimmed_alias = alias.trim().to_string();
     let created = service.create(CreateIdentityRequest {
         alias: trimmed_alias.clone(),
@@ -379,15 +436,150 @@ pub async fn import_identity(
     Ok(imported)
 }
 
+/// Display or copy the SSH public key for a configured Host alias.
+#[action(
+    id = "identity.pubkey",
+    cli = "pubkey",
+    aliases = ["key", "show"],
+    validate = validate_pubkey_identity
+)]
+pub async fn pubkey_identity(
+    ctx: &AppContext,
+    /// SSH host alias whose public key to print or copy
+    alias: String,
+    /// Copy the public key directly to the system clipboard
+    #[arg(long, short = 'c')]
+    copy: bool,
+) -> Result<PublicKeyInfo, AppError> {
+    let service = ctx.require_service::<SshService>()?;
+    let mut info = service.public_key(alias.trim())?;
+    if copy {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|err| AppError::external(format!("clipboard unavailable: {err}")))?;
+        clipboard
+            .set_text(info.public_key.clone())
+            .map_err(|err| AppError::external(format!("failed to copy public key: {err}")))?;
+        info.copied = true;
+    }
+    Ok(info)
+}
+
 /// Inspect existing `~/.ssh/config`, key permissions, and untracked keys in `~/.ssh`.
 #[action(
     id = "ssh.inspect",
     cli = "inspect",
-    aliases = ["config"]
+    aliases = ["ssh-config"]
 )]
 pub async fn inspect_ssh_config(ctx: &AppContext) -> Result<SshInspection, AppError> {
     let service = ctx.require_service::<SshService>()?;
     service.inspect()
+}
+
+/// View, initialize, update, or validate Nysh's user-editable `config.toml`.
+#[action(
+    id = "config.manage",
+    cli = "config",
+    validate = validate_manage_config
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn manage_config(
+    ctx: &AppContext,
+    /// Write a documented starter `config.toml` (safe by default; fails if file already exists)
+    #[arg(long)]
+    init: bool,
+    /// Overwrite an existing `config.toml` when used with `--init`
+    #[arg(long)]
+    force: bool,
+    /// Validate `config.toml` syntax and references (exits non-zero when issues are found)
+    #[arg(long)]
+    validate: bool,
+    /// Update `[appearance].theme` (`nyverune` or `light`)
+    #[arg(long)]
+    theme: Option<String>,
+    /// Update `[ssh].key_type` default algorithm (`ed25519`, `rsa`, `ecdsa`, etc.)
+    #[arg(long)]
+    key_type: Option<String>,
+    /// Update `[ssh].default_directory` (e.g. `~/.ssh`)
+    #[arg(long)]
+    ssh_dir: Option<String>,
+    /// Update top-level `ssh_config` path (e.g. `~/.ssh/config`)
+    #[arg(long)]
+    ssh_config: Option<String>,
+) -> Result<ConfigView, AppError> {
+    let store = ctx.require_service::<ConfigStore>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+
+    let has_updates =
+        theme.is_some() || key_type.is_some() || ssh_dir.is_some() || ssh_config.is_some();
+
+    let mut config = if has_updates {
+        store.update_and_save(|cfg| {
+            if let Some(t) = &theme {
+                cfg.appearance.theme = t.trim().to_ascii_lowercase();
+            }
+            if let Some(kt) = &key_type {
+                cfg.ssh.key_type = kt.trim().to_ascii_lowercase();
+            }
+            if let Some(dir) = &ssh_dir {
+                cfg.ssh.default_directory = dir.trim().to_string();
+            }
+            if let Some(path) = &ssh_config {
+                cfg.ssh_config = path.trim().to_string();
+            }
+        })?
+    } else {
+        store.snapshot()?
+    };
+
+    let mut initialized = false;
+    if init {
+        write_starter_config(&config, force)?;
+        initialized = true;
+        config = store.snapshot()?;
+    }
+
+    let known_aliases: Vec<String> = ssh
+        .list(None)?
+        .into_iter()
+        .map(|identity| identity.alias)
+        .collect();
+    let diags = validate_config_diagnostics(&config, &known_aliases);
+    let issues: Vec<String> = diags
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.severity,
+                DiagnosticSeverity::Warning | DiagnosticSeverity::Error
+            )
+        })
+        .map(|d| match &d.suggestion {
+            Some(hint) => format!("[{}] {} (hint: {hint})", d.code, d.message),
+            None => format!("[{}] {}", d.code, d.message),
+        })
+        .collect();
+
+    let valid = issues.is_empty();
+    if validate && !valid {
+        let mut errs = ValidationErrors::new();
+        for issue in &issues {
+            errs.add("config", issue.clone());
+        }
+        return Err(AppError::validation(errs));
+    }
+
+    Ok(ConfigView {
+        config_path: config.config_path.display().to_string(),
+        exists: config.config_path.exists(),
+        initialized,
+        valid,
+        theme: config.appearance.theme.clone(),
+        ssh_config: config.ssh_config.clone(),
+        key_type: config.ssh.key_type.clone(),
+        default_directory: config.ssh.default_directory.clone(),
+        default_identity: config.default_identity().map(ToOwned::to_owned),
+        profiles_count: config.identities.len(),
+        issues,
+    })
 }
 
 /// View, set, or clear the default SSH identity stored in `config.toml`.
@@ -754,21 +946,31 @@ pub async fn clone_repo(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        });
-    let dest_ref = chosen_dest.map(Path::new);
+        })
+        .map(std::path::PathBuf::from);
 
-    git.clone_repo(
-        trimmed_url,
-        identity_arg.as_deref(),
-        dest_ref,
-        effective_name.as_deref(),
-        effective_email.as_deref(),
-        ssh,
-        &config,
-    )
+    let git_owned = git.clone();
+    let ssh_owned = ssh.clone();
+    let url_owned = trimmed_url.to_string();
+    let tracker_owned = ctx.service::<CloneProgressTracker>().cloned();
+
+    tokio::task::spawn_blocking(move || {
+        git_owned.clone_repo_with_tracker(
+            &url_owned,
+            identity_arg.as_deref(),
+            chosen_dest.as_deref(),
+            effective_name.as_deref(),
+            effective_email.as_deref(),
+            &ssh_owned,
+            &config,
+            tracker_owned.as_ref(),
+        )
+    })
+    .await
+    .map_err(|err| AppError::external(format!("clone task failed: {err}")))?
 }
 
-/// Diagnose common Git remote, authorship, and SSH authentication issues in the current repository.
+/// Run full environment, `config.toml`, SSH health, and Git repository diagnostics with recovery guidance.
 #[action(
     id = "git.diagnose",
     cli = "diagnose",
@@ -782,12 +984,12 @@ pub async fn diagnose_repo(
     /// Also run a live `ssh -T` authentication test for the matched identity
     #[arg(long)]
     test_auth: bool,
-) -> Result<GitRepoInspection, AppError> {
+) -> Result<DoctorReport, AppError> {
     let git = ctx.require_service::<GitService>()?;
     let ssh = ctx.require_service::<SshService>()?;
     let config = load_config_snapshot(ctx)?;
     let path_ref = path.as_deref().map(Path::new);
-    git.inspect_repo(path_ref, ssh, &config, test_auth)
+    run_doctor(git, path_ref, ssh, &config, test_auth)
 }
 
 impl Default for CreateIdentityInput {
@@ -797,7 +999,7 @@ impl Default for CreateIdentityInput {
             host_name: String::from("github.com"),
             user: String::from("git"),
             email: String::new(),
-            algorithm: String::from("ed25519"),
+            algorithm: Some(String::from("ed25519")),
             passphrase: String::new(),
             git_name: None,
             git_email: None,
