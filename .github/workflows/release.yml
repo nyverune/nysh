@@ -50,6 +50,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Generate Cargo.lock when not tracked
+        if: hashFiles('nysh/Cargo.lock') == ''
+        working-directory: ./nysh
+        run: cargo generate-lockfile
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:

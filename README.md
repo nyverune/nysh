@@ -114,7 +114,7 @@ Requires Rust **1.85+** (Edition 2024):
 ```bash
 git clone https://github.com/nyverune/nysh.git
 cd nysh/nysh
-cargo install --path . --locked
+cargo install --path .
 ```
 
 ## CLI & TUI
