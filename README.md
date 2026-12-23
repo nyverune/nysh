@@ -104,7 +104,7 @@ Or download an archive directly from [GitHub Releases](https://github.com/nyveru
 
 ```bash
 sha256sum -c checksums.txt --ignore-missing
-tar -xzf nysh-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf nysh-v0.3.2-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ### From Source
@@ -135,8 +135,13 @@ nysh config --init                         # write a documented starter ~/.confi
 nysh config --theme light --key-type ed25519
 nysh config --validate                     # validate config.toml syntax & references (exits non-zero on issues)
 nysh default github-personal               # set default SSH identity in config.toml
-nysh profile github-work --git-name "Nyverune Work" --git-email dev@company.com
+nysh profile github-work --git-name "Nyverune Work" --git-email dev@company.com --owner company-org
 nysh repo --format table                   # detect current Git repo, remotes, SSH alias & diagnostics
+nysh remote                                # preview adding `origin` using default identity + `.git` folder name
+nysh remote --yes                          # add `origin` (`git@<default>:<owner>/<folder>.git`) & sync local author
+nysh remote custom-name --name upstream --identity github-work --owner org --yes
+nysh remote --init --verify --yes          # initialize a fresh folder (`git init`), add remote & verify via ls-remote
+nysh remote-rm upstream --yes              # safely remove a Git remote (preview by default)
 nysh assign                                # interactively choose an identity (or default_identity) to assign
 nysh assign github-work --yes              # confirm and apply remote URL & local authorship update (alias: `switch`/`use`)
 nysh clone git@github.com:org/repo.git     # clone using default_identity (or --identity <alias>) & set local Git author
@@ -159,9 +164,9 @@ nysh
 | `n` | Identities | Create a new SSH identity (uses `ssh.key_type` from `config.toml`) |
 | `i` | Identities | Import an existing private key (verifies Unix `0600` permissions) |
 | `/` | Identities | Live filter identities by alias, host, key type, or Git email (`Esc` clears) |
-| `g` | Identities | Inspect current Git repository, remotes & diagnostics (`a` to assign, `t` to test auth) |
+| `g` | Identities | Inspect current Git repository, remotes & diagnostics (`n` add remote, `a` assign, `d` remove, `c` copy URL, `t` test auth) |
 | `k` | Identities | Identity-aware `git clone` with live SSH URL preview & progress streaming |
-| `p` | Identities | Edit per-identity Git authorship profile (`git_name`, `git_email`) |
+| `p` | Identities | Edit per-identity Git authorship & default remote owner (`git_name`, `git_email`, `owner`) |
 | `s` | Identities | Set selected identity as default SSH identity |
 | `v` | Identities | Inspect `~/.ssh/config`, key health & adopt untracked keys with `↑/↓` + `Enter` |
 | `c` | Identities | Copy selected public key to clipboard |
@@ -260,10 +265,12 @@ secondary = "#FF5CB8"
 [identities.github-personal]
 git_name = "Nyverune"
 git_email = "personal@nyverune.dev"
+owner = "nyverune"
 
 [identities.github-work]
 git_name = "Nyverune Work"
 git_email = "dev@company.com"
+owner = "company-org"
 ```
 
 Nysh works with sensible defaults when no configuration file exists. For scripting or isolated environments, you can override file paths via environment variables:

@@ -5,6 +5,15 @@ All notable changes to **Nysh** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-12-23
+
+### Added
+- **Identity-aware Git remote creation (`nysh remote` / `add-remote` / `remote-add`)**: generates an identity-bound SSH remote URL (`git@<alias>:<owner>/<repo>.git`) using `ssh.default_identity` and the folder name containing `.git` by default, while allowing overrides for identity (`--identity`/`-i`), repository name (`[REPO]` or `owner/repo` shorthand), owner/namespace (`--owner`/`-o`), remote name (`--name`/`-r`, default `origin`), or custom URL rewriting (`--url`/`-u`).
+- **One-step initialization, force update, and reachability check**: added `--init` (runs `git init` when not yet inside a Git repo), `--force` (updates an existing remote URL safely), `--verify` (checks remote reachability via non-interactive `git ls-remote --heads`), automatic local Git authorship sync (`--no-authorship` to opt out), and next-step `git push -u` guidance.
+- **Safe remote removal (`nysh remote-rm` / `rm-remote` / `remove-remote`)**: previews before removing a remote in CLI (`--yes` or interactive prompt confirms) and uses a focus-trapping danger modal in the TUI.
+- **Per-identity default `owner` in `config.toml`**: configurable via `nysh profile <alias> --owner <owner>`, `nysh create --owner`, `nysh import --owner`, and the TUI Profile view (`p`).
+- **Upgraded TUI Repo view & new `AddRemote` view**: select among multiple remotes with `↑/↓`, add remotes with `n`/`+` (auto-pre-filled with default identity, owner, `.git` folder name, and live SSH URL preview; suggests `upstream` when `origin` already exists), assign to the highlighted remote (`a`), remove with confirmation modal (`d`), and copy the highlighted remote URL (`c`).
+
 ## [0.3.1] — 2026-12-18
 
 ### Added
