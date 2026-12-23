@@ -261,6 +261,129 @@ pub fn infer_repo_dir_name(raw: &str) -> Option<String> {
     }
 }
 
+/// Extracts the default repository name from the directory containing `.git`.
+#[must_use]
+pub fn default_repo_name_from_root(repo_root: &Path) -> Option<String> {
+    let name = repo_root.file_name()?.to_str()?.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn is_valid_single_owner_slug(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.chars().any(char::is_whitespace)
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_valid_owner_namespace(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    trimmed.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
+fn is_valid_repo_segment(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.chars().any(char::is_whitespace)
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Resolves the default Git host owner/namespace (e.g. GitHub username or org) for `identity`:
+/// 1. Explicit `explicit_owner`,
+/// 2. Persisted `[identities.<alias>].owner` in `config.toml`,
+/// 3. Single-token slug `[identities.<alias>].git_name` (when it contains no whitespace),
+/// 4. Fallback derived from the SSH alias (`identity.suggested_git_name()`).
+#[must_use]
+pub fn resolve_identity_owner(
+    identity: &SshIdentity,
+    config: &AppConfig,
+    explicit_owner: Option<&str>,
+) -> String {
+    if let Some(explicit) = explicit_owner.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.trim_matches('/').to_string();
+    }
+    if let Some(profile) = config.identity_profile(&identity.alias) {
+        if let Some(owner) = profile
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return owner.trim_matches('/').to_string();
+        }
+        if let Some(name) = profile
+            .git_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_single_owner_slug(s))
+        {
+            return name.to_string();
+        }
+    }
+    identity.suggested_git_name()
+}
+
+/// Generates an identity-bound SSH remote URL (`<user>@<alias>:<owner>/<repo>.git`).
+///
+/// If `repo_input` contains a `/` (e.g. `"my-org/my-repo"`), its prefix overrides `default_owner`.
+/// Returns `(resolved_owner, normalized_repo_name, ssh_remote_url)`.
+pub fn build_remote_url_for_identity(
+    identity: &SshIdentity,
+    default_owner: &str,
+    repo_input: &str,
+) -> Result<(String, String, String), AppError> {
+    let trimmed_repo = repo_input.trim().trim_matches('/');
+    let (raw_owner, raw_repo) = match trimmed_repo.rsplit_once('/') {
+        Some((prefix, leaf)) if !prefix.trim().is_empty() => (prefix.trim(), leaf.trim()),
+        _ => (default_owner.trim().trim_matches('/'), trimmed_repo),
+    };
+
+    let clean_repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+
+    let mut errs = ValidationErrors::new();
+    if !is_valid_owner_namespace(raw_owner) {
+        errs.add(
+            "owner",
+            format!(
+                "Invalid repository owner/namespace `{raw_owner}` (use letters, digits, '-', '_', '.', or '/')"
+            ),
+        );
+    }
+    if !is_valid_repo_segment(clean_repo) {
+        errs.add(
+            "repo",
+            format!("Invalid repository name `{raw_repo}` (use letters, digits, '-', '_', or '.')"),
+        );
+    }
+    errs.into_result().map_err(AppError::validation)?;
+
+    let user = {
+        let u = identity.user.trim();
+        if u.is_empty() { "git" } else { u }
+    };
+    let url = format!("{user}@{}:{raw_owner}/{clean_repo}.git", identity.alias);
+    Ok((raw_owner.to_string(), clean_repo.to_string(), url))
+}
+
 /// Information about a single Git remote in a repository.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GitRemoteInfo {
@@ -505,6 +628,200 @@ impl CliOutput for RepoAssignmentPlan {
     }
 }
 
+/// Result of verifying a Git remote's reachability via `git ls-remote`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum RemoteVerifyStatus {
+    /// Remote repository responded cleanly to `git ls-remote`.
+    Reachable(String),
+    /// Remote repository could not be reached or does not exist yet on the host.
+    Unreachable(String),
+}
+
+impl fmt::Display for RemoteVerifyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reachable(detail) => write!(f, "reachable ({detail})"),
+            Self::Unreachable(reason) => write!(f, "unreachable ({reason})"),
+        }
+    }
+}
+
+/// Parameters for planning or applying an identity-aware Git remote addition/update.
+#[derive(Clone, Debug, Default)]
+pub struct AddRemoteRequest<'a> {
+    /// Optional repository directory path (defaults to working directory).
+    pub path: Option<&'a Path>,
+    /// Git remote name (defaults to `"origin"`).
+    pub remote_name: &'a str,
+    /// Explicit SSH identity alias (falls back to `config.default_identity()`).
+    pub identity: Option<&'a str>,
+    /// Optional repository owner/namespace override.
+    pub owner: Option<&'a str>,
+    /// Optional repository name override (defaults to the `.git` folder's name; supports `owner/repo`).
+    pub repo_name: Option<&'a str>,
+    /// Optional explicit SSH or HTTPS URL override (automatically rewritten to the selected identity).
+    pub explicit_url: Option<&'a str>,
+    /// Whether to update an existing remote URL instead of failing with a conflict.
+    pub force: bool,
+    /// Whether to run `git init` if the target directory is not yet a Git repository.
+    pub init_if_missing: bool,
+    /// Whether to apply local `git config user.name` and `user.email` from the identity profile.
+    pub apply_authorship: bool,
+    /// Whether to run a live `git ls-remote` connectivity check after applying.
+    pub verify: bool,
+}
+
+/// Preview or applied result of adding (or updating) a Git remote with an SSH identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AddRemotePlan {
+    /// Root directory of the Git repository (where `.git` lives or will be initialized).
+    pub repo_root: String,
+    /// Current Git branch (or `main`/`(unborn)` for newly initialized repos).
+    pub branch: String,
+    /// Target remote name (e.g. `"origin"`, `"upstream"`).
+    pub remote_name: String,
+    /// Selected SSH identity alias.
+    pub identity_alias: String,
+    /// `true` when the alias came from `config.toml`'s `default_identity`.
+    pub used_default_identity: bool,
+    /// Resolved repository owner/namespace.
+    pub owner: String,
+    /// Resolved repository name (defaults to the folder containing `.git`).
+    pub repo_name: String,
+    /// Existing URL on `remote_name`, populated when updating with `--force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_url: Option<String>,
+    /// Generated or rewritten SSH remote URL.
+    pub proposed_url: String,
+    /// `true` when this operation updates an existing remote instead of adding a new one.
+    pub will_update_existing: bool,
+    /// `true` when `git init` will be (or was) executed before adding the remote.
+    pub will_init_repo: bool,
+    /// Previous local `git config user.name`.
+    pub current_git_name: Option<String>,
+    /// Previous local `git config user.email`.
+    pub current_git_email: Option<String>,
+    /// Proposed (or applied) local `git config user.name`.
+    pub proposed_git_name: Option<String>,
+    /// Proposed (or applied) local `git config user.email`.
+    pub proposed_git_email: Option<String>,
+    /// `true` when local `user.name` or `user.email` will change (or changed).
+    pub authorship_changed: bool,
+    /// Optional live `git ls-remote` verification result when `--verify` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<RemoteVerifyStatus>,
+    /// `true` when changes were actually applied; `false` when preview-only.
+    pub applied: bool,
+}
+
+impl CliOutput for AddRemotePlan {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        let mode = if self.applied { "APPLIED" } else { "PREVIEW" };
+        let action = if self.will_update_existing {
+            "update remote"
+        } else if self.will_init_repo {
+            "git init + add remote"
+        } else {
+            "add remote"
+        };
+        let source = if self.used_default_identity {
+            " (default)"
+        } else {
+            ""
+        };
+        writeln!(writer, "Status:\t\t{mode} ({action})")?;
+        writeln!(writer, "Repository:\t{}", self.repo_root)?;
+        writeln!(writer, "Branch:\t\t{}", self.branch)?;
+        writeln!(writer, "Identity:\t{}{source}", self.identity_alias)?;
+        writeln!(writer, "Remote:\t\t{}", self.remote_name)?;
+        if let Some(existing) = &self.existing_url {
+            writeln!(writer, "Current URL:\t{existing}")?;
+        }
+        writeln!(writer, "Remote URL:\t{}", self.proposed_url)?;
+        if let Some(name) = &self.proposed_git_name {
+            writeln!(
+                writer,
+                "Git user.name:\t{} -> {name}",
+                self.current_git_name.as_deref().unwrap_or("(unset)")
+            )?;
+        }
+        if let Some(email) = &self.proposed_git_email {
+            writeln!(
+                writer,
+                "Git user.email:\t{} -> {email}",
+                self.current_git_email.as_deref().unwrap_or("(unset)")
+            )?;
+        }
+        if let Some(verify) = &self.verify_status {
+            writeln!(writer, "Verification:\t{verify}")?;
+        }
+        if self.applied {
+            let push_branch = if self.branch.is_empty() || self.branch == "(unborn)" {
+                "main"
+            } else {
+                self.branch.as_str()
+            };
+            writeln!(
+                writer,
+                "\nNext:\tPush your branch with `git push -u {} {push_branch}`.",
+                self.remote_name
+            )?;
+        } else {
+            writeln!(
+                writer,
+                "\nPreview only — re-run with `--yes` to apply these changes."
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        let mode = if self.applied { "applied" } else { "preview" };
+        writeln!(
+            writer,
+            "{mode}\t{}\t{}\t{}",
+            self.remote_name, self.identity_alias, self.proposed_url
+        )
+    }
+}
+
+/// Preview or applied result of removing a Git remote from a repository.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RemoveRemotePlan {
+    /// Root directory of the Git repository.
+    pub repo_root: String,
+    /// Name of the Git remote being removed.
+    pub remote_name: String,
+    /// URL configured on the remote prior to removal.
+    pub current_url: String,
+    /// `true` when the remote was removed; `false` when preview-only.
+    pub applied: bool,
+}
+
+impl CliOutput for RemoveRemotePlan {
+    fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        let mode = if self.applied { "REMOVED" } else { "PREVIEW" };
+        writeln!(writer, "Status:\t\t{mode}")?;
+        writeln!(writer, "Repository:\t{}", self.repo_root)?;
+        writeln!(writer, "Remote:\t\t{}", self.remote_name)?;
+        writeln!(writer, "URL:\t\t{}", self.current_url)?;
+        if !self.applied {
+            writeln!(
+                writer,
+                "\nPreview only — re-run with `--yes` to remove remote `{}`.",
+                self.remote_name
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        let mode = if self.applied { "removed" } else { "preview" };
+        writeln!(writer, "{mode}\t{}\t{}", self.remote_name, self.current_url)
+    }
+}
+
 /// Output returned after cloning a repository with a selected or default SSH identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CloneRepoResult {
@@ -700,6 +1017,11 @@ impl GitService {
         self
     }
 
+    /// Returns the effective working directory (`working_dir` if pinned, otherwise process cwd).
+    pub fn working_dir_or_cwd(&self) -> Result<PathBuf, AppError> {
+        self.resolve_dir(None)
+    }
+
     fn resolve_dir(&self, explicit: Option<&Path>) -> Result<PathBuf, AppError> {
         if let Some(p) = explicit {
             return Ok(p.to_path_buf());
@@ -871,13 +1193,15 @@ impl GitService {
         let mut auth_check = None;
 
         if remotes.is_empty() {
+            let add_hint = match config.default_identity() {
+                Some(_) => String::from("Add a remote with `nysh remote --yes`."),
+                None => String::from("Add a remote with `nysh remote --identity <alias> --yes`."),
+            };
             diagnostics.push(RepoDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: String::from("remote.none"),
                 message: String::from("No Git remotes configured in this repository."),
-                suggestion: Some(String::from(
-                    "Add a remote with `git remote add origin git@<alias>:owner/repo.git`.",
-                )),
+                suggestion: Some(add_hint),
             });
         } else if let Some(primary) = primary_remote
             .as_deref()
@@ -1234,6 +1558,345 @@ impl GitService {
         Ok(plan)
     }
 
+    fn detect_or_prepare_repo_root(
+        &self,
+        path: Option<&Path>,
+        init_if_missing: bool,
+    ) -> Result<(PathBuf, bool), AppError> {
+        match self.detect_repo_root(path) {
+            Ok(root) => Ok((root, false)),
+            Err(err) if init_if_missing && matches!(err.kind(), ErrorKind::NotFound(_)) => {
+                let dir = self.resolve_dir(path)?;
+                if !dir.exists() {
+                    return Err(AppError::not_found(format!(
+                        "directory `{}` does not exist",
+                        dir.display()
+                    )));
+                }
+                if !dir.is_dir() {
+                    let mut errs = ValidationErrors::new();
+                    errs.add("path", format!("`{}` is not a directory", dir.display()));
+                    return Err(AppError::validation(errs));
+                }
+                let canonical = dir.canonicalize().unwrap_or(dir);
+                Ok((canonical, true))
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound(_)) => {
+                let dir = self
+                    .resolve_dir(path)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                Err(AppError::not_found(format!(
+                    "`{}` is not inside a Git repository (run `git init` or pass `--init`)",
+                    dir.display()
+                )))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Computes a non-destructive [`AddRemotePlan`] for adding (or `--force` updating) a Git
+    /// remote with an identity-bound SSH URL and optional local Git authorship sync.
+    pub fn plan_add_remote(
+        &self,
+        req: &AddRemoteRequest<'_>,
+        ssh: &SshService,
+        config: &AppConfig,
+    ) -> Result<AddRemotePlan, AppError> {
+        let remote_name = req.remote_name.trim();
+        if remote_name.is_empty() || remote_name.chars().any(char::is_whitespace) {
+            let mut errs = ValidationErrors::new();
+            errs.add(
+                "name",
+                "Remote name is required and cannot contain whitespace (e.g. origin)",
+            );
+            return Err(AppError::validation(errs));
+        }
+
+        let (repo_root, will_init_repo) =
+            self.detect_or_prepare_repo_root(req.path, req.init_if_missing)?;
+
+        let identities = ssh.list(None)?;
+        let explicit_url = req.explicit_url.map(str::trim).filter(|s| !s.is_empty());
+
+        let (resolved_alias, used_default_identity) = match req
+            .identity
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => (explicit.to_string(), false),
+            None => match explicit_url.and_then(|u| detect_identity_from_url(u, &identities)) {
+                Some(from_url) => (from_url, false),
+                None => match config.default_identity() {
+                    Some(default_id) => (default_id.to_string(), true),
+                    None => {
+                        let mut errs = ValidationErrors::new();
+                        errs.add(
+                            "identity",
+                            "No SSH identity specified and no `default_identity` is configured in config.toml (pass `--identity <alias>` or run `nysh default <alias>`)",
+                        );
+                        return Err(AppError::validation(errs));
+                    }
+                },
+            },
+        };
+
+        let Some(selected) = identities
+            .iter()
+            .find(|id| id.alias == resolved_alias)
+            .cloned()
+        else {
+            return Err(AppError::not_found(format_missing_alias_error(
+                &resolved_alias,
+                ssh.config_path(),
+                &identities,
+            )));
+        };
+
+        let existing_url = if will_init_repo {
+            None
+        } else {
+            let out = self.run_git_capture(&repo_root, &["remote", "get-url", remote_name])?;
+            if out.status.success() {
+                let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if url.is_empty() { None } else { Some(url) }
+            } else {
+                None
+            }
+        };
+
+        if existing_url.is_some() && !req.force {
+            return Err(AppError::conflict(format!(
+                "Git remote `{remote_name}` already exists in `{}` (pass `--force` to update its URL, or `--name <other>` to add a different remote)",
+                repo_root.display()
+            )));
+        }
+
+        let (owner, repo_name, proposed_url) = if let Some(raw_url) = explicit_url {
+            let rewritten = rewrite_remote_url(raw_url, &selected.alias, &selected.user)?;
+            let parsed = parse_remote_url(&rewritten);
+            let inferred_repo = infer_repo_dir_name(&rewritten)
+                .or_else(|| default_repo_name_from_root(&repo_root))
+                .unwrap_or_default();
+            let inferred_owner = parsed
+                .repo_path
+                .trim_matches('/')
+                .rsplit_once('/')
+                .map(|(prefix, _)| prefix.to_string())
+                .unwrap_or_else(|| resolve_identity_owner(&selected, config, req.owner));
+            (inferred_owner, inferred_repo, rewritten)
+        } else {
+            let default_owner = resolve_identity_owner(&selected, config, req.owner);
+            let repo_input = match req.repo_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_string(),
+                None => default_repo_name_from_root(&repo_root).ok_or_else(|| {
+                    let mut errs = ValidationErrors::new();
+                    errs.add(
+                        "repo",
+                        "Could not infer repository name from directory; pass a repository name",
+                    );
+                    AppError::validation(errs)
+                })?,
+            };
+            build_remote_url_for_identity(&selected, &default_owner, &repo_input)?
+        };
+
+        let branch = if will_init_repo {
+            String::from("(unborn)")
+        } else {
+            self.read_branch(&repo_root)
+        };
+
+        let authorship = if will_init_repo {
+            GitAuthorship::default()
+        } else {
+            self.read_authorship(&repo_root)
+        };
+
+        let (proposed_git_name, proposed_git_email) = if req.apply_authorship {
+            resolve_identity_authorship(&selected, config, None, None)
+        } else {
+            (None, None)
+        };
+
+        let name_changed = proposed_git_name
+            .as_deref()
+            .is_some_and(|next| authorship.local_name.as_deref() != Some(next));
+        let email_changed = proposed_git_email
+            .as_deref()
+            .is_some_and(|next| authorship.local_email.as_deref() != Some(next));
+
+        let will_update_existing = existing_url.is_some();
+
+        Ok(AddRemotePlan {
+            repo_root: repo_root.display().to_string(),
+            branch,
+            remote_name: remote_name.to_string(),
+            identity_alias: selected.alias,
+            used_default_identity,
+            owner,
+            repo_name,
+            existing_url,
+            proposed_url,
+            will_update_existing,
+            will_init_repo,
+            current_git_name: authorship.local_name,
+            current_git_email: authorship.local_email,
+            proposed_git_name,
+            proposed_git_email,
+            authorship_changed: name_changed || email_changed,
+            verify_status: None,
+            applied: false,
+        })
+    }
+
+    /// Applies an [`AddRemotePlan`], optionally initializing the repository, adding/updating
+    /// the Git remote URL, configuring local Git authorship, and verifying remote reachability.
+    pub fn apply_add_remote(
+        &self,
+        req: &AddRemoteRequest<'_>,
+        ssh: &SshService,
+        config: &AppConfig,
+    ) -> Result<AddRemotePlan, AppError> {
+        let mut plan = self.plan_add_remote(req, ssh, config)?;
+        let repo_root = PathBuf::from(&plan.repo_root);
+
+        if plan.will_init_repo {
+            let init_out = self.run_git_capture(&repo_root, &["init", "-q"])?;
+            if !init_out.status.success() {
+                let stderr = String::from_utf8_lossy(&init_out.stderr);
+                return Err(AppError::external(format!(
+                    "git init failed: {}",
+                    stderr.trim()
+                )));
+            }
+            plan.branch = self.read_branch(&repo_root);
+        }
+
+        let remote_args: [&str; 4] = if plan.will_update_existing {
+            ["remote", "set-url", &plan.remote_name, &plan.proposed_url]
+        } else {
+            ["remote", "add", &plan.remote_name, &plan.proposed_url]
+        };
+        let output = self.run_git_capture(&repo_root, &remote_args)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::external(format!(
+                "git {} failed: {}",
+                remote_args.join(" "),
+                stderr.trim()
+            )));
+        }
+
+        if let Some(name) = &plan.proposed_git_name {
+            self.set_local_git_config(&repo_root, "user.name", name)?;
+        }
+        if let Some(email) = &plan.proposed_git_email {
+            self.set_local_git_config(&repo_root, "user.email", email)?;
+        }
+
+        if req.verify {
+            plan.verify_status = Some(self.verify_remote(&repo_root, &plan.remote_name, ssh));
+        }
+
+        plan.applied = true;
+        Ok(plan)
+    }
+
+    /// Runs a non-interactive `git ls-remote --heads <remote_name>` check using Nysh's
+    /// configured SSH config to verify that the remote repository is reachable.
+    #[must_use]
+    pub fn verify_remote(
+        &self,
+        repo_root: &Path,
+        remote_name: &str,
+        ssh: &SshService,
+    ) -> RemoteVerifyStatus {
+        let mut cmd = self.git_command(repo_root);
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            build_noninteractive_git_ssh_command(ssh.config_path()),
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .args(["ls-remote", "--heads", remote_name]);
+
+        match cmd.output() {
+            Ok(output) if output.status.success() => {
+                let branches = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+                let detail = if branches == 0 {
+                    String::from("empty remote repository")
+                } else if branches == 1 {
+                    String::from("1 branch")
+                } else {
+                    format!("{branches} branches")
+                };
+                RemoteVerifyStatus::Reachable(detail)
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let first_line = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("remote repository unreachable");
+                RemoteVerifyStatus::Unreachable(first_line.to_string())
+            }
+            Err(err) => RemoteVerifyStatus::Unreachable(format!("failed to invoke git: {err}")),
+        }
+    }
+
+    /// Computes a non-destructive preview for removing `remote_name` from the repository.
+    pub fn plan_remove_remote(
+        &self,
+        path: Option<&Path>,
+        remote_name: &str,
+    ) -> Result<RemoveRemotePlan, AppError> {
+        let name = remote_name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            let mut errs = ValidationErrors::new();
+            errs.add("remote", "Git remote name is required (e.g. origin)");
+            return Err(AppError::validation(errs));
+        }
+        let repo_root = self.detect_repo_root(path)?;
+        let out = self.run_git_capture(&repo_root, &["remote", "get-url", name])?;
+        if !out.status.success() {
+            return Err(AppError::not_found(format!(
+                "Git remote `{name}` not found in {}",
+                repo_root.display()
+            )));
+        }
+        let current_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(RemoveRemotePlan {
+            repo_root: repo_root.display().to_string(),
+            remote_name: name.to_string(),
+            current_url,
+            applied: false,
+        })
+    }
+
+    /// Removes `remote_name` from the Git repository.
+    pub fn apply_remove_remote(
+        &self,
+        path: Option<&Path>,
+        remote_name: &str,
+    ) -> Result<RemoveRemotePlan, AppError> {
+        let mut plan = self.plan_remove_remote(path, remote_name)?;
+        let repo_root = PathBuf::from(&plan.repo_root);
+        let output = self.run_git_capture(&repo_root, &["remote", "remove", &plan.remote_name])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::external(format!(
+                "git remote remove failed: {}",
+                stderr.trim()
+            )));
+        }
+        plan.applied = true;
+        Ok(plan)
+    }
+
     fn set_local_git_config(
         &self,
         repo_root: &Path,
@@ -1485,6 +2148,13 @@ impl GitService {
 fn build_git_ssh_command(ssh_config_path: &Path) -> String {
     let escaped = ssh_config_path.display().to_string().replace('\'', "'\\''");
     format!("ssh -F '{escaped}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new")
+}
+
+fn build_noninteractive_git_ssh_command(ssh_config_path: &Path) -> String {
+    let escaped = ssh_config_path.display().to_string().replace('\'', "'\\''");
+    format!(
+        "ssh -F '{escaped}' -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+    )
 }
 
 fn check_authorship_diagnostics(
