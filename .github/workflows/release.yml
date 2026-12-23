@@ -14,30 +14,30 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: nysh
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
             archive: tar.gz
             bin: nysh
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             archive: tar.gz
             bin: nysh
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: nysh
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
             archive: zip
             bin: nysh.exe
 
@@ -45,10 +45,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Rust stable (${{ matrix.target }})
+      - name: Install Rust stable (${{ matrix.name }})
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Generate Cargo.lock when not tracked
         if: hashFiles('nysh/Cargo.lock') == ''
@@ -59,11 +59,26 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: nysh
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
 
-      - name: Build release binary
+      - name: Build release binary (Unix)
+        if: matrix.archive == 'tar.gz'
         working-directory: ./nysh
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for TARGET in "${TARGETS[@]}"; do
+            echo "::group::Building ${TARGET}"
+            cargo build --release --locked --target "${TARGET}"
+            echo "::endgroup::"
+          done
+
+      - name: Build release binary (Windows)
+        if: matrix.archive == 'zip'
+        working-directory: ./nysh
+        shell: pwsh
+        run: cargo build --release --locked --target ${{ matrix.targets }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -71,27 +86,32 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
-          NAME="nysh-${TAG}-${{ matrix.target }}"
-          mkdir -p stage dist
-          cp "nysh/target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
-          cp README.md CHANGELOG.md LICENSE stage/
-          tar -czf "dist/${NAME}.tar.gz" -C stage "${{ matrix.bin }}" README.md CHANGELOG.md LICENSE
+          mkdir -p dist
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for TARGET in "${TARGETS[@]}"; do
+            NAME="nysh-${TAG}-${TARGET}"
+            rm -rf stage
+            mkdir -p stage
+            cp "nysh/target/${TARGET}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+            cp README.md CHANGELOG.md LICENSE stage/
+            tar -czf "dist/${NAME}.tar.gz" -C stage "${{ matrix.bin }}" README.md CHANGELOG.md LICENSE
+          done
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
-          $name = "nysh-$tag-${{ matrix.target }}"
+          $name = "nysh-$tag-${{ matrix.targets }}"
           New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
-          Copy-Item "nysh\target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\${{ matrix.bin }}"
+          Copy-Item "nysh\target\${{ matrix.targets }}\release\${{ matrix.bin }}" "stage\${{ matrix.bin }}"
           Copy-Item README.md, CHANGELOG.md, LICENSE stage\
           Compress-Archive -Path stage\* -DestinationPath "dist\$name.zip" -Force
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nysh-${{ matrix.target }}
+          name: nysh-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
