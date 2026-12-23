@@ -18,11 +18,13 @@ use nysh::domain::{
     remove_host_block, suggest_alias_from_key_path,
 };
 use nysh::git::{
-    CloneProgressTracker, GitService, RemoteProtocol, detect_identity_from_url,
-    infer_repo_dir_name, parse_remote_url, rewrite_remote_url,
+    AddRemotePlan, CloneProgressTracker, GitService, RemoteProtocol, RemoveRemotePlan,
+    build_remote_url_for_identity, default_repo_name_from_root, detect_identity_from_url,
+    infer_repo_dir_name, parse_remote_url, resolve_identity_owner, rewrite_remote_url,
 };
 use nysh::prompt::{
-    CliPromptPolicy, prompt_confirm_assign, prompt_missing_authorship, prompt_select_identity,
+    CliPromptPolicy, prompt_confirm_add_remote, prompt_confirm_assign,
+    prompt_confirm_remove_remote, prompt_missing_authorship, prompt_select_identity,
 };
 use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode};
 use std::io::Cursor;
@@ -499,6 +501,8 @@ fn compiled_nysh_binary_help_runs_headlessly() {
     assert!(stdout.contains("profile"), "help:\n{stdout}");
     assert!(stdout.contains("repo"), "help:\n{stdout}");
     assert!(stdout.contains("assign"), "help:\n{stdout}");
+    assert!(stdout.contains("remote"), "help:\n{stdout}");
+    assert!(stdout.contains("remote-rm"), "help:\n{stdout}");
     assert!(stdout.contains("clone"), "help:\n{stdout}");
     assert!(stdout.contains("diagnose"), "help:\n{stdout}");
 
@@ -508,7 +512,10 @@ fn compiled_nysh_binary_help_runs_headlessly() {
         .expect("spawn nysh --version");
     assert!(ver_output.status.success());
     let ver_stdout = String::from_utf8_lossy(&ver_output.stdout);
-    assert!(ver_stdout.contains("0.3.1"), "version:\n{ver_stdout}");
+    assert!(
+        ver_stdout.contains(env!("CARGO_PKG_VERSION")),
+        "version:\n{ver_stdout}"
+    );
 }
 
 #[tokio::test]
@@ -701,7 +708,10 @@ async fn tui_renders_identities_table_and_details_panel() {
         .expect("render initial snapshot");
     assert_eq!(driver.current_route(), NyshRoute::Identities);
     assert!(snapshot.contains("Nysh"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("v0.3.1"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        "snapshot:\n{snapshot}"
+    );
     assert!(snapshot.contains("SSH Identities"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("1 keys"), "snapshot:\n{snapshot}");
     assert!(
@@ -731,7 +741,7 @@ async fn tui_renders_identities_table_and_details_panel() {
         "top outer margin should be blank:\n{snapshot}"
     );
     assert!(
-        lines[1].contains("Nysh") && lines[1].contains("v0.3.1"),
+        lines[1].contains("Nysh") && lines[1].contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
         "main panel top border should carry title and version:\n{snapshot}"
     );
     let bottom_hints_row = lines[lines.len() - 3];
@@ -2808,4 +2818,539 @@ async fn tui_onboarding_live_filter_help_modal_and_one_key_inspect_adopt() {
         cleared.contains("2 keys"),
         "expected cleared filter showing 2 keys:\n{cleared}"
     );
+}
+
+// -----------------------------------------------------------------------------
+// 6. Git Remote Addition, Removal, Verification & Owner Profile Tests
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cli_remote_add_uses_default_identity_and_git_folder_name_and_allows_overrides() {
+    let env = TempSshEnv::new("cli_remote_add");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWork dev@acme.example",
+    );
+
+    let repo_dir = env.init_git_repo("my-cool-app", None);
+    let nested_dir = repo_dir.join("src").join("nested");
+    fs::create_dir_all(&nested_dir).expect("create nested subdir");
+
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.replace_identity_profile_full(
+        "github-personal",
+        Some(String::from("Nyverune")),
+        Some(String::from("personal@nyverune.dev")),
+        Some(String::from("nyverune")),
+    );
+    cfg.replace_identity_profile_full(
+        "github-work",
+        Some(String::from("Nyverune Work")),
+        Some(String::from("dev@acme.example")),
+        Some(String::from("acme-corp")),
+    );
+    save_config(&cfg).expect("save config");
+
+    // Verify helper resolution directly
+    let identities = env.service().list(None).expect("list identities");
+    assert_eq!(
+        resolve_identity_owner(&identities[0], &cfg, None),
+        "nyverune"
+    );
+    assert_eq!(
+        default_repo_name_from_root(&repo_dir).as_deref(),
+        Some("my-cool-app")
+    );
+    assert_eq!(
+        build_remote_url_for_identity(&identities[0], "nyverune", "my-cool-app")
+            .expect("build url")
+            .2,
+        "git@github-personal:nyverune/my-cool-app.git"
+    );
+
+    // Run from a nested subdirectory: folder name must still resolve to `my-cool-app` (where .git lives)
+    let nested_git = GitService::with_working_dir(&nested_dir);
+
+    // 1. Preview without `--yes` does not mutate remotes
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "remote"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let preview = String::from_utf8_lossy(&stdout);
+    assert!(preview.contains("PREVIEW"), "preview:\n{preview}");
+    assert!(
+        preview.contains("git@github-personal:nyverune/my-cool-app.git"),
+        "preview:\n{preview}"
+    );
+    assert!(
+        read_git_value(&repo_dir, &["remote"]).is_empty(),
+        "preview must not add remote"
+    );
+
+    // 2. Apply default remote with `--yes`
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            ["nysh", "--format", "table", "remote", "--yes"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let applied = String::from_utf8_lossy(&stdout);
+    assert!(applied.contains("APPLIED"), "applied:\n{applied}");
+    assert!(
+        applied.contains("git push -u origin"),
+        "applied:\n{applied}"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-personal:nyverune/my-cool-app.git"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "user.name"]),
+        "Nyverune"
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "user.email"]),
+        "personal@nyverune.dev"
+    );
+
+    // 3. Adding duplicate `origin` without `--force` fails cleanly with Conflict
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(["nysh", "remote", "--yes"], false, &mut stdout, &mut stderr)
+        .await;
+    assert_ne!(code, ExitCode::SUCCESS);
+    let conflict_err = String::from_utf8_lossy(&stderr);
+    assert!(
+        conflict_err.contains("already exists"),
+        "expected conflict error:\n{conflict_err}"
+    );
+
+    // 4. Add a second remote overriding identity, owner, repo name, and remote name
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "add-remote",
+                "custom-repo",
+                "--name",
+                "upstream",
+                "--identity",
+                "github-work",
+                "--owner",
+                "partner-org",
+                "--no-authorship",
+                "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "upstream"]),
+        "git@github-work:partner-org/custom-repo.git"
+    );
+    // `--no-authorship` preserved existing local authorship
+    assert_eq!(
+        read_git_value(&repo_dir, &["config", "--local", "user.name"]),
+        "Nyverune"
+    );
+
+    // 5. Add remote using `owner/repo` shorthand and custom `--url` rewrite
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "remote",
+                "other-org/shorthand-repo",
+                "--name",
+                "fork",
+                "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "fork"]),
+        "git@github-personal:other-org/shorthand-repo.git"
+    );
+
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "remote",
+                "--name",
+                "mirror",
+                "--url",
+                "https://github.com/ext/mirror-repo.git",
+                "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "mirror"]),
+        "git@github-personal:ext/mirror-repo.git"
+    );
+
+    // 6. Update existing `origin` with `--force --yes`
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "remote",
+                "renamed-app",
+                "--identity",
+                "github-work",
+                "--force",
+                "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-work:acme-corp/renamed-app.git"
+    );
+
+    // 7. Remove remote preview & confirm via `remote-rm`
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg.clone(), env.service(), nested_git.clone())
+        .run_with_args_and_io(
+            ["nysh", "remote-rm", "fork"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        !read_git_value(&repo_dir, &["remote", "get-url", "fork"]).is_empty(),
+        "preview must not remove remote"
+    );
+
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(cfg, env.service(), nested_git)
+        .run_with_args_and_io(
+            ["nysh", "remote-rm", "fork", "--yes"],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let remotes_list = read_git_value(&repo_dir, &["remote"]);
+    assert!(
+        !remotes_list.lines().any(|r| r == "fork"),
+        "fork should be removed:\n{remotes_list}"
+    );
+}
+
+#[tokio::test]
+async fn cli_remote_init_verify_and_profile_owner_persist() {
+    let env = TempSshEnv::new("cli_remote_init_verify");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    let bare = env.init_bare_repo_with_commit("fresh-service");
+
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    save_config(&cfg).expect("save config");
+
+    // Configure `--owner` via `nysh profile`
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application(cfg.clone(), env.service())
+        .run_with_args_and_io(
+            [
+                "nysh",
+                "--format",
+                "json",
+                "profile",
+                "github-personal",
+                "--git-name",
+                "Nyverune",
+                "--git-email",
+                "personal@nyverune.dev",
+                "--owner",
+                "nyverune",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let profile_json = String::from_utf8_lossy(&stdout);
+    assert!(
+        profile_json.contains("\"owner\": \"nyverune\""),
+        "json:\n{profile_json}"
+    );
+
+    let reloaded_cfg = load_config_from(&cfg_path);
+    assert_eq!(
+        reloaded_cfg
+            .identity_profile("github-personal")
+            .and_then(|p| p.owner.as_deref()),
+        Some("nyverune")
+    );
+
+    // Create a plain non-git folder `fresh-service` and run `nysh remote --init --verify --yes`
+    let fresh_dir = env.dir.join("fresh-service");
+    fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+    let bare_url = format!("file://{}", bare.display());
+    let git = GitService::with_working_dir(&fresh_dir).with_git_config(
+        format!("url.{bare_url}.insteadOf"),
+        "git@github-personal:nyverune/fresh-service.git",
+    );
+
+    stdout.clear();
+    stderr.clear();
+    let code = build_application_with_git(reloaded_cfg, env.service(), git)
+        .run_with_args_and_io(
+            [
+                "nysh", "--format", "json", "remote", "--init", "--verify", "--yes",
+            ],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let json = String::from_utf8_lossy(&stdout);
+    assert!(json.contains("\"will_init_repo\": true"), "json:\n{json}");
+    assert!(json.contains("\"applied\": true"), "json:\n{json}");
+    assert!(json.contains("\"state\": \"reachable\""), "json:\n{json}");
+    assert!(fresh_dir.join(".git").exists(), "should initialize .git");
+    assert_eq!(
+        read_git_value(&fresh_dir, &["remote", "get-url", "origin"]),
+        "git@github-personal:nyverune/fresh-service.git"
+    );
+}
+
+#[test]
+fn prompts_confirm_add_and_remove_remote() {
+    let add_plan = AddRemotePlan {
+        repo_root: String::from("/tmp/demo"),
+        branch: String::from("main"),
+        remote_name: String::from("origin"),
+        identity_alias: String::from("github-personal"),
+        used_default_identity: true,
+        owner: String::from("nyverune"),
+        repo_name: String::from("demo"),
+        existing_url: None,
+        proposed_url: String::from("git@github-personal:nyverune/demo.git"),
+        will_update_existing: false,
+        will_init_repo: false,
+        current_git_name: None,
+        current_git_email: None,
+        proposed_git_name: Some(String::from("Nyverune")),
+        proposed_git_email: Some(String::from("personal@nyverune.dev")),
+        authorship_changed: true,
+        verify_status: None,
+        applied: false,
+    };
+
+    let mut out = Vec::new();
+    let confirmed =
+        prompt_confirm_add_remote(&add_plan, &mut Cursor::new("y\n"), &mut out).expect("confirm");
+    assert!(confirmed);
+    assert!(String::from_utf8_lossy(&out).contains("git@github-personal:nyverune/demo.git"));
+
+    let mut out_no = Vec::new();
+    let declined =
+        prompt_confirm_add_remote(&add_plan, &mut Cursor::new("\n"), &mut out_no).expect("default");
+    assert!(!declined);
+
+    let rm_plan = RemoveRemotePlan {
+        repo_root: String::from("/tmp/demo"),
+        remote_name: String::from("upstream"),
+        current_url: String::from("git@github-work:acme/demo.git"),
+        applied: false,
+    };
+    let mut rm_out = Vec::new();
+    let rm_yes =
+        prompt_confirm_remove_remote(&rm_plan, &mut Cursor::new("si\n"), &mut rm_out).expect("rm");
+    assert!(rm_yes);
+    assert!(String::from_utf8_lossy(&rm_out).contains("upstream"));
+}
+
+#[tokio::test]
+async fn tui_add_remote_multi_remote_selection_and_remove_remote_modal() {
+    let env = TempSshEnv::new("tui_add_remove_remote");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWork dev@acme.example",
+    );
+
+    let repo_dir = env.init_git_repo("tui-remote-app", None);
+    let cfg_path = env.dir.join("nysh-config.toml");
+    let mut cfg = env.config_with_path(&cfg_path);
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.replace_identity_profile_full(
+        "github-personal",
+        Some(String::from("Nyverune")),
+        Some(String::from("personal@nyverune.dev")),
+        Some(String::from("nyverune")),
+    );
+    cfg.replace_identity_profile_full(
+        "github-work",
+        Some(String::from("Work Dev")),
+        Some(String::from("dev@acme.example")),
+        Some(String::from("acme")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let app_ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone()))
+            .with_service(GitService::with_working_dir(&repo_dir))
+            .with_service(CliPromptPolicy::new(false)),
+    );
+    let mut driver = NyshTuiDriver::new(app_ctx, cfg, ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // 1. Open Repo view (`g`), see empty remotes hint
+    driver.dispatch_event(&key(KeyCode::Char('g')));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::Repo);
+    let repo_empty = driver.render_snapshot(110, 26).expect("repo empty snap");
+    assert!(
+        repo_empty.contains("no remotes configured"),
+        "expected empty remotes:\n{repo_empty}"
+    );
+
+    // 2. Press `n` to open AddRemote form — pre-filled with `origin`, `github-personal`, `nyverune`, `tui-remote-app`
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::AddRemote);
+    let add_snap = driver.render_snapshot(110, 28).expect("add remote snap");
+    assert!(
+        add_snap.contains("git@github-personal:nyverune/tui-remote-app.git"),
+        "expected live preview with default identity and folder name:\n{add_snap}"
+    );
+
+    // Submit with Ctrl+S -> adds `origin` and returns to Repo view
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::Repo);
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@github-personal:nyverune/tui-remote-app.git"
+    );
+
+    // 3. Press `n` again -> defaults remote name to `upstream` since `origin` already exists
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::AddRemote);
+    // Change identity to `github-work` (auto-updates owner to `acme`) & repo name to `custom-app`
+    driver.send_msg(NyshMsg::SetRemoteIdentity(String::from("github-work")));
+    driver.send_msg(NyshMsg::SetRemoteRepoName(String::from("custom-app")));
+    let add_snap2 = driver.render_snapshot(110, 28).expect("add remote snap 2");
+    assert!(
+        add_snap2.contains("upstream -> git@github-work:acme/custom-app.git"),
+        "expected updated preview for upstream:\n{add_snap2}"
+    );
+    driver.dispatch_event(&key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.settle_async().await;
+    assert_eq!(driver.current_route(), NyshRoute::Repo);
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "upstream"]),
+        "git@github-work:acme/custom-app.git"
+    );
+
+    // 4. Select second remote (`Down`) and remove it via `d` danger confirmation modal
+    driver.dispatch_event(&key(KeyCode::Down));
+    driver.dispatch_event(&key(KeyCode::Char('d')));
+    driver.settle_async().await;
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    let rm_modal = driver.render_snapshot(110, 28).expect("rm modal snap");
+    assert!(
+        rm_modal.contains("Remove Git Remote `upstream`"),
+        "expected remove remote confirmation modal:\n{rm_modal}"
+    );
+
+    driver.dispatch_event(&key(KeyCode::Char('y')));
+    driver.settle_async().await;
+    assert!(driver.runtime.overlays.is_empty());
+    let remotes_after = read_git_value(&repo_dir, &["remote"]);
+    assert!(remotes_after.lines().any(|r| r == "origin"));
+    assert!(!remotes_after.lines().any(|r| r == "upstream"));
+
+    // 5. Pressing Esc once from Repo returns directly to Identities
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
 }
