@@ -15,12 +15,13 @@ use crate::domain::{
     SshInspection, SshService, format_missing_alias_error,
 };
 use crate::git::{
-    CloneProgressTracker, CloneRepoResult, DiagnosticSeverity, GitRepoInspection, GitService,
-    RemoteProtocol, RepoAssignmentPlan, detect_identity_from_url, parse_remote_url,
+    AddRemotePlan, AddRemoteRequest, CloneProgressTracker, CloneRepoResult, DiagnosticSeverity,
+    GitRepoInspection, GitService, RemoteProtocol, RemoveRemotePlan, RepoAssignmentPlan,
+    detect_identity_from_url, parse_remote_url,
 };
 use crate::prompt::{
-    CliPromptPolicy, interactive_confirm_assign, interactive_missing_authorship,
-    interactive_select_identity,
+    CliPromptPolicy, interactive_confirm_add_remote, interactive_confirm_assign,
+    interactive_confirm_remove_remote, interactive_missing_authorship, interactive_select_identity,
 };
 use nyrui::prelude::*;
 use std::path::Path;
@@ -195,6 +196,67 @@ pub fn validate_configure_profile(
         errors.add("alias", "SSH host alias is required");
     }
     validate_optional_email_field("git_email", input.git_email.as_deref(), &mut errors);
+    if let Some(owner) = input.owner.as_deref() {
+        let trimmed = owner.trim();
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_whitespace) {
+            errors.add("owner", "Owner/namespace cannot contain whitespace");
+        }
+    }
+    errors.into_result()
+}
+
+/// Validates [`AddGitRemoteInput`].
+pub fn validate_add_remote(input: &AddGitRemoteInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    let name = input.name.trim();
+    if name.is_empty() {
+        errors.add("name", "Git remote name is required (e.g. origin)");
+    } else if name.chars().any(char::is_whitespace) {
+        errors.add("name", "Git remote name cannot contain whitespace");
+    }
+    if let Some(identity) = input.identity.as_deref() {
+        let trimmed = identity.trim();
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_whitespace) {
+            errors.add("identity", "Identity alias cannot contain whitespace");
+        }
+    }
+    if let Some(owner) = input.owner.as_deref() {
+        let trimmed = owner.trim();
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_whitespace) {
+            errors.add("owner", "Owner/namespace cannot contain whitespace");
+        }
+    }
+    if let Some(repo) = input.repo.as_deref() {
+        let trimmed = repo.trim();
+        if !trimmed.is_empty() && trimmed.chars().any(char::is_whitespace) {
+            errors.add("repo", "Repository name cannot contain whitespace");
+        }
+    }
+    if let Some(url) = input.url.as_deref() {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            let parsed = parse_remote_url(trimmed);
+            if parsed.protocol == RemoteProtocol::LocalOrOther || parsed.repo_path.trim().is_empty()
+            {
+                errors.add(
+                    "url",
+                    "Provide a valid Git SSH or HTTPS repository URL (e.g. git@github.com:owner/repo.git)",
+                );
+            }
+        }
+    }
+    errors.into_result()
+}
+
+/// Validates [`RemoveGitRemoteInput`].
+pub fn validate_remove_remote(input: &RemoveGitRemoteInput) -> Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    let name = input.remote.trim();
+    if name.is_empty() {
+        errors.add("remote", "Git remote name is required (e.g. origin)");
+    } else if name.chars().any(char::is_whitespace) {
+        errors.add("remote", "Git remote name cannot contain whitespace");
+    }
     errors.into_result()
 }
 
@@ -253,12 +315,14 @@ fn persist_identity_metadata(
     alias: &str,
     git_name: Option<String>,
     git_email: Option<String>,
+    owner: Option<String>,
     set_default: bool,
 ) -> Result<(), AppError> {
     let has_profile_updates = git_name.as_deref().is_some_and(|s| !s.trim().is_empty())
         || git_email.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_owner_update = owner.as_deref().is_some_and(|s| !s.trim().is_empty());
 
-    if !has_profile_updates && !set_default {
+    if !has_profile_updates && !has_owner_update && !set_default {
         return Ok(());
     }
 
@@ -266,6 +330,9 @@ fn persist_identity_metadata(
         store.update_and_save(|cfg| {
             if has_profile_updates {
                 cfg.upsert_identity_profile(alias, git_name, git_email);
+            }
+            if has_owner_update {
+                cfg.set_identity_owner(alias, owner);
             }
             if set_default {
                 cfg.set_default_identity(Some(alias.to_string()));
@@ -325,6 +392,9 @@ pub async fn create_identity(
     /// Optional local Git `user.email` stored in `config.toml` for this identity
     #[arg(long)]
     git_email: Option<String>,
+    /// Optional default Git host owner/username (e.g. GitHub username or org) for generating remote URLs
+    #[arg(long)]
+    owner: Option<String>,
     /// Mark this identity as `ssh.default_identity` in `config.toml`
     #[arg(long)]
     default: bool,
@@ -357,7 +427,14 @@ pub async fn create_identity(
     let effective_git_email = git_email
         .filter(|e| !e.trim().is_empty())
         .or_else(|| Some(email.trim().to_string()));
-    persist_identity_metadata(ctx, &trimmed_alias, git_name, effective_git_email, default)?;
+    persist_identity_metadata(
+        ctx,
+        &trimmed_alias,
+        git_name,
+        effective_git_email,
+        owner,
+        default,
+    )?;
     Ok(created)
 }
 
@@ -438,6 +515,9 @@ pub async fn import_identity(
     /// Optional local Git `user.email` stored in `config.toml` for this identity
     #[arg(long)]
     git_email: Option<String>,
+    /// Optional default Git host owner/username (e.g. GitHub username or org) for generating remote URLs
+    #[arg(long)]
+    owner: Option<String>,
     /// Mark this identity as `ssh.default_identity` in `config.toml`
     #[arg(long)]
     default: bool,
@@ -452,7 +532,7 @@ pub async fn import_identity(
         port,
         fix_permissions,
     })?;
-    persist_identity_metadata(ctx, &trimmed_alias, git_name, git_email, default)?;
+    persist_identity_metadata(ctx, &trimmed_alias, git_name, git_email, owner, default)?;
     Ok(imported)
 }
 
@@ -664,7 +744,7 @@ pub async fn set_default_identity(
     })
 }
 
-/// View or configure per-identity Git authorship (`git_name`, `git_email`) in `config.toml`.
+/// View or configure per-identity Git authorship (`git_name`, `git_email`) and default remote `owner` in `config.toml`.
 #[action(
     id = "identity.profile",
     cli = "profile",
@@ -680,7 +760,10 @@ pub async fn configure_identity_profile(
     /// Local Git `user.email` for this identity
     #[arg(long)]
     git_email: Option<String>,
-    /// Clear stored Git authorship profile for this identity
+    /// Default Git host owner/username or organization (used when generating remote URLs)
+    #[arg(long)]
+    owner: Option<String>,
+    /// Clear stored Git authorship profile and owner for this identity
     #[arg(long)]
     clear: bool,
 ) -> Result<IdentityProfileInfo, AppError> {
@@ -699,9 +782,9 @@ pub async fn configure_identity_profile(
 
     let snapshot = if clear {
         store.update_and_save(|cfg| {
-            cfg.replace_identity_profile(target, None, None);
+            cfg.replace_identity_profile_full(target, None, None, None);
         })?
-    } else if git_name.is_some() || git_email.is_some() {
+    } else if git_name.is_some() || git_email.is_some() || owner.is_some() {
         store.update_and_save(|cfg| {
             let existing = cfg.identity_profile(target).cloned().unwrap_or_default();
             let next_name = match git_name {
@@ -726,7 +809,18 @@ pub async fn configure_identity_profile(
                 }
                 None => existing.git_email,
             };
-            cfg.replace_identity_profile(target, next_name, next_email);
+            let next_owner = match owner {
+                Some(raw) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                None => existing.owner,
+            };
+            cfg.replace_identity_profile_full(target, next_name, next_email, next_owner);
         })?
     } else {
         store.snapshot()?
@@ -737,6 +831,7 @@ pub async fn configure_identity_profile(
         alias: target.to_string(),
         git_name: profile.and_then(|p| p.git_name.clone()),
         git_email: profile.and_then(|p| p.git_email.clone()),
+        owner: profile.and_then(|p| p.owner.clone()),
         is_default: snapshot.default_identity() == Some(target),
     })
 }
@@ -884,6 +979,207 @@ pub async fn assign_repo_identity(
         );
     }
 
+    Ok(plan)
+}
+
+/// Add (or `--force` update) a Git remote with an identity-bound SSH URL generated from the
+/// default SSH identity and the repository folder name (both customizable).
+#[action(
+    id = "git.remote_add",
+    cli = "remote",
+    aliases = ["add-remote", "remote-add"],
+    validate = validate_add_remote
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_git_remote(
+    ctx: &AppContext,
+    /// Optional repository name override (defaults to the folder containing `.git`; also accepts `owner/repo`)
+    #[arg(value_name = "REPO")]
+    repo: Option<String>,
+    /// Git remote name to add or update
+    #[arg(long, short = 'r', default_value = "origin")]
+    name: String,
+    /// SSH host alias to use (defaults to `ssh.default_identity` in `config.toml`)
+    #[arg(long, short = 'i')]
+    identity: Option<String>,
+    /// Repository owner/username or org namespace override (defaults to identity profile `owner`)
+    #[arg(long, short = 'o')]
+    owner: Option<String>,
+    /// Explicit SSH or HTTPS repository URL override (automatically rewritten to the selected identity)
+    #[arg(long, short = 'u')]
+    url: Option<String>,
+    /// Optional repository directory path (defaults to current working directory)
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+    /// Update the remote URL if a remote with `--name` already exists
+    #[arg(long, short = 'f')]
+    force: bool,
+    /// Run `git init` automatically if the target directory is not yet a Git repository
+    #[arg(long)]
+    init: bool,
+    /// Do not update local `git config user.name` / `user.email` from the identity profile
+    #[arg(long)]
+    no_authorship: bool,
+    /// Verify remote repository reachability via `git ls-remote` after applying
+    #[arg(long)]
+    verify: bool,
+    /// Confirm and apply the remote addition/update without prompting
+    #[arg(long, short = 'y')]
+    yes: bool,
+) -> Result<AddRemotePlan, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let ssh = ctx.require_service::<SshService>()?;
+    let mut config = load_config_snapshot(ctx)?;
+    let identities = ssh.list(None)?;
+    let apply_authorship = !no_authorship;
+
+    let explicit_identity = identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let url_trimmed = url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let (identity_arg, resolved_alias) = if let Some(explicit) = explicit_identity {
+        (Some(explicit.clone()), Some(explicit))
+    } else if let Some(from_url) =
+        url_trimmed.and_then(|raw| detect_identity_from_url(raw, &identities))
+    {
+        (Some(from_url.clone()), Some(from_url))
+    } else if let Some(default_id) = config.default_identity() {
+        (None, Some(default_id.to_string()))
+    } else if can_prompt_cli(ctx) && !identities.is_empty() {
+        let (chosen, save_default) = interactive_select_identity(&identities, true)?;
+        if save_default && let Some(store) = ctx.service::<ConfigStore>() {
+            config = store.update_and_save(|cfg| {
+                cfg.set_default_identity(Some(chosen.clone()));
+            })?;
+            (None, Some(chosen))
+        } else {
+            (Some(chosen.clone()), Some(chosen))
+        }
+    } else {
+        (None, None)
+    };
+
+    if apply_authorship
+        && can_prompt_cli(ctx)
+        && let Some(alias) = resolved_alias.as_deref()
+        && let Some(selected) = identities.iter().find(|id| id.alias == alias)
+    {
+        let existing = config.identity_profile(alias);
+        let existing_name = existing.and_then(|p| p.git_name.as_deref());
+        let existing_email = existing.and_then(|p| p.git_email.as_deref());
+        if existing_name.is_none() || existing_email.is_none() {
+            let (prompted_name, prompted_email) = interactive_missing_authorship(
+                alias,
+                existing_name,
+                existing_email,
+                &selected.suggested_git_name(),
+                selected.public_key_email().as_deref(),
+            )?;
+            if let Some(store) = ctx.service::<ConfigStore>() {
+                config = store.update_and_save(|cfg| {
+                    cfg.upsert_identity_profile(alias, prompted_name, prompted_email);
+                })?;
+            }
+        }
+    }
+
+    let path_owned = path.map(std::path::PathBuf::from);
+    let remote_name = name.trim().to_string();
+
+    let plan = {
+        let req = AddRemoteRequest {
+            path: path_owned.as_deref(),
+            remote_name: &remote_name,
+            identity: identity_arg.as_deref(),
+            owner: owner.as_deref(),
+            repo_name: repo.as_deref(),
+            explicit_url: url_trimmed,
+            force,
+            init_if_missing: init,
+            apply_authorship,
+            verify,
+        };
+        if !yes {
+            let preview = git.plan_add_remote(&req, ssh, &config)?;
+            if !can_prompt_cli(ctx) || !interactive_confirm_add_remote(&preview)? {
+                return Ok(preview);
+            }
+        }
+        None::<AddRemotePlan>
+    };
+    let _ = plan;
+
+    if verify {
+        let git_owned = git.clone();
+        let ssh_owned = ssh.clone();
+        let url_owned = url_trimmed.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let req = AddRemoteRequest {
+                path: path_owned.as_deref(),
+                remote_name: &remote_name,
+                identity: identity_arg.as_deref(),
+                owner: owner.as_deref(),
+                repo_name: repo.as_deref(),
+                explicit_url: url_owned.as_deref(),
+                force,
+                init_if_missing: init,
+                apply_authorship,
+                verify: true,
+            };
+            git_owned.apply_add_remote(&req, &ssh_owned, &config)
+        })
+        .await
+        .map_err(|err| AppError::external(format!("add remote task failed: {err}")))?
+    } else {
+        let req = AddRemoteRequest {
+            path: path_owned.as_deref(),
+            remote_name: &remote_name,
+            identity: identity_arg.as_deref(),
+            owner: owner.as_deref(),
+            repo_name: repo.as_deref(),
+            explicit_url: url_trimmed,
+            force,
+            init_if_missing: init,
+            apply_authorship,
+            verify: false,
+        };
+        git.apply_add_remote(&req, ssh, &config)
+    }
+}
+
+/// Remove a Git remote from the current repository (preview by default; `--yes` applies).
+#[action(
+    id = "git.remote_rm",
+    cli = "remote-rm",
+    aliases = ["rm-remote", "remove-remote"],
+    validate = validate_remove_remote
+)]
+pub async fn remove_git_remote(
+    ctx: &AppContext,
+    /// Git remote name to remove (e.g. origin, upstream)
+    remote: String,
+    /// Optional repository directory path (defaults to current working directory)
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+    /// Confirm and remove the remote without prompting
+    #[arg(long, short = 'y')]
+    yes: bool,
+) -> Result<RemoveRemotePlan, AppError> {
+    let git = ctx.require_service::<GitService>()?;
+    let path_ref = path.as_deref().map(Path::new);
+    let target = remote.trim();
+
+    if yes {
+        return git.apply_remove_remote(path_ref, target);
+    }
+
+    let plan = git.plan_remove_remote(path_ref, target)?;
+    if can_prompt_cli(ctx) && interactive_confirm_remove_remote(&plan)? {
+        return git.apply_remove_remote(path_ref, target);
+    }
     Ok(plan)
 }
 
@@ -1085,6 +1381,7 @@ impl Default for CreateIdentityInput {
             passphrase: String::new(),
             git_name: None,
             git_email: None,
+            owner: None,
             default: false,
         }
     }
@@ -1101,6 +1398,7 @@ impl Default for ImportIdentityInput {
             fix_permissions: false,
             git_name: None,
             git_email: None,
+            owner: None,
             default: false,
         }
     }
@@ -1127,7 +1425,26 @@ impl Default for ConfigureIdentityProfileInput {
             alias: String::new(),
             git_name: None,
             git_email: None,
+            owner: None,
             clear: false,
+        }
+    }
+}
+
+impl Default for AddGitRemoteInput {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            name: String::from("origin"),
+            identity: None,
+            owner: None,
+            url: None,
+            path: None,
+            force: false,
+            init: false,
+            no_authorship: false,
+            verify: false,
+            yes: true,
         }
     }
 }

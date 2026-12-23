@@ -1,7 +1,8 @@
 //! **Nysh** — Dual-interface (TUI + CLI) SSH identity & Git repository manager built with [`nyrui`].
 //!
 //! Both the headless CLI subcommands (`list`, `create`, `import`, `pubkey`, `delete`, `test`,
-//! `inspect`, `config`, `default`, `profile`, `repo`, `assign`, `clone`, `diagnose`/`doctor`)
+//! `inspect`, `config`, `default`, `profile`, `repo`, `assign`, `remote`, `remote-rm`, `clone`,
+//! `diagnose`/`doctor`)
 //! and the interactive TUI dispatch the exact same validated `#[action]` definitions against
 //! [`domain::SshService`], [`git::GitService`], and [`config::ConfigStore`].
 
@@ -15,9 +16,9 @@ pub mod prompt;
 pub mod tui;
 
 use crate::actions::{
-    AssignRepoIdentity, CloneRepo, ConfigureIdentityProfile, CreateIdentity, DeleteIdentity,
-    DiagnoseRepo, ImportIdentity, InspectGitRepo, InspectSshConfig, ListIdentities, ManageConfig,
-    PubkeyIdentity, SetDefaultIdentity, TestIdentity,
+    AddGitRemote, AssignRepoIdentity, CloneRepo, ConfigureIdentityProfile, CreateIdentity,
+    DeleteIdentity, DiagnoseRepo, ImportIdentity, InspectGitRepo, InspectSshConfig, ListIdentities,
+    ManageConfig, PubkeyIdentity, RemoveGitRemote, SetDefaultIdentity, TestIdentity,
 };
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::SshService;
@@ -75,6 +76,8 @@ pub fn build_application_with_policy(
         .register_cli_action::<ConfigureIdentityProfile>()
         .register_cli_action::<InspectGitRepo>()
         .register_cli_action::<AssignRepoIdentity>()
+        .register_cli_action::<AddGitRemote>()
+        .register_cli_action::<RemoveGitRemote>()
         .register_cli_action::<CloneRepo>()
         .register_cli_action::<DiagnoseRepo>()
         .tui_runner(move |launch| tui::run_interactive_tui(config, launch))

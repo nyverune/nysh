@@ -5,7 +5,7 @@
 //! interactive TUI is active.
 
 use crate::domain::SshIdentity;
-use crate::git::RepoAssignmentPlan;
+use crate::git::{AddRemotePlan, RemoveRemotePlan, RepoAssignmentPlan};
 use nyrui::prelude::AppError;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;
@@ -236,6 +236,98 @@ pub fn prompt_confirm_assign(
         .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
     let answer = read_trimmed_line(reader)?;
     Ok(parse_yes_no(&answer, false))
+}
+
+/// Prints an [`AddRemotePlan`] preview and asks the user to confirm adding/updating the remote.
+pub fn prompt_confirm_add_remote(
+    plan: &AddRemotePlan,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<bool, AppError> {
+    let heading = if plan.will_update_existing {
+        format!("Proposed Git remote update for `{}`:", plan.repo_root)
+    } else if plan.will_init_repo {
+        format!(
+            "Proposed `git init` and remote addition for `{}`:",
+            plan.repo_root
+        )
+    } else {
+        format!("Proposed Git remote addition for `{}`:", plan.repo_root)
+    };
+
+    writeln!(writer, "{heading}")
+        .and_then(|()| writeln!(writer, "  Identity: {}", plan.identity_alias))
+        .and_then(|()| writeln!(writer, "  Remote:   {}", plan.remote_name))
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+
+    if let Some(existing) = &plan.existing_url {
+        writeln!(writer, "    current:  {existing}")
+            .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+    }
+    writeln!(writer, "    url:      {}", plan.proposed_url)
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+
+    if let Some(name) = &plan.proposed_git_name {
+        writeln!(
+            writer,
+            "  Git user.name:  {} -> {name}",
+            plan.current_git_name.as_deref().unwrap_or("(unset)")
+        )
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+    }
+    if let Some(email) = &plan.proposed_git_email {
+        writeln!(
+            writer,
+            "  Git user.email: {} -> {email}",
+            plan.current_git_email.as_deref().unwrap_or("(unset)")
+        )
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+    }
+
+    let question = if plan.will_update_existing {
+        "Update this Git remote? [y/N]: "
+    } else {
+        "Add this Git remote? [y/N]: "
+    };
+    write!(writer, "{question}")
+        .and_then(|()| writer.flush())
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+    let answer = read_trimmed_line(reader)?;
+    Ok(parse_yes_no(&answer, false))
+}
+
+/// Prints a [`RemoveRemotePlan`] preview and asks the user to confirm removing the remote.
+pub fn prompt_confirm_remove_remote(
+    plan: &RemoveRemotePlan,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<bool, AppError> {
+    writeln!(writer, "Remove Git remote from `{}`:", plan.repo_root)
+        .and_then(|()| writeln!(writer, "  Remote: {}", plan.remote_name))
+        .and_then(|()| writeln!(writer, "  URL:    {}", plan.current_url))
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+
+    write!(writer, "Remove remote `{}`? [y/N]: ", plan.remote_name)
+        .and_then(|()| writer.flush())
+        .map_err(|e| AppError::external(format!("prompt write failed: {e}")))?;
+    let answer = read_trimmed_line(reader)?;
+    Ok(parse_yes_no(&answer, false))
+}
+
+/// Interactive `stdin`/`stderr` wrapper for [`prompt_confirm_add_remote`].
+pub fn interactive_confirm_add_remote(plan: &AddRemotePlan) -> Result<bool, AppError> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    prompt_confirm_add_remote(plan, &mut reader, &mut stderr)
+}
+
+/// Interactive `stdin`/`stderr` wrapper for [`prompt_confirm_remove_remote`].
+pub fn interactive_confirm_remove_remote(plan: &RemoveRemotePlan) -> Result<bool, AppError> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    prompt_confirm_remove_remote(plan, &mut reader, &mut stderr)
 }
 
 /// Interactive `stdin`/`stderr` wrapper for [`prompt_select_identity`].
