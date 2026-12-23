@@ -280,7 +280,7 @@ impl Default for SshConfigSection {
     }
 }
 
-/// Per-identity Git commit authorship defaults stored under `[identities.<alias>]`.
+/// Per-identity Git commit authorship and default remote owner stored under `[identities.<alias>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityProfile {
     /// Local `git config user.name` applied when cloning or assigning with this identity.
@@ -289,10 +289,14 @@ pub struct IdentityProfile {
     /// Local `git config user.email` applied when cloning or assigning with this identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_email: Option<String>,
+    /// Default Git host account/organization namespace (e.g. `"nyverune"`) used when generating
+    /// new remote URLs (`git@<alias>:<owner>/<repo>.git`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl IdentityProfile {
-    /// Returns `true` when neither `git_name` nor `git_email` is configured.
+    /// Returns `true` when `git_name`, `git_email`, and `owner` are all empty or unset.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -301,6 +305,7 @@ impl IdentityProfile {
                 .git_email
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty())
+            && self.owner.as_deref().is_none_or(|s| s.trim().is_empty())
     }
 }
 
@@ -471,19 +476,47 @@ impl AppConfig {
         }
     }
 
-    /// Replaces the entire [`IdentityProfile`] for `alias`, removing the entry when both fields
-    /// are empty.
+    /// Sets or clears the default remote owner/namespace for `alias`.
+    pub fn set_identity_owner(&mut self, alias: &str, owner: Option<String>) {
+        let cleaned = owner
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let entry = self.identities.entry(alias.to_string()).or_default();
+        entry.owner = cleaned;
+        if entry.is_empty() {
+            self.identities.remove(alias);
+        }
+    }
+
+    /// Replaces the entire [`IdentityProfile`] for `alias`, preserving any configured `owner`
+    /// and removing the entry when all fields are empty.
     pub fn replace_identity_profile(
         &mut self,
         alias: &str,
         git_name: Option<String>,
         git_email: Option<String>,
     ) {
+        let existing_owner = self.identities.get(alias).and_then(|p| p.owner.clone());
+        self.replace_identity_profile_full(alias, git_name, git_email, existing_owner);
+    }
+
+    /// Replaces `git_name`, `git_email`, and `owner` for `alias`, removing the entry when all
+    /// fields are empty.
+    pub fn replace_identity_profile_full(
+        &mut self,
+        alias: &str,
+        git_name: Option<String>,
+        git_email: Option<String>,
+        owner: Option<String>,
+    ) {
         let profile = IdentityProfile {
             git_name: git_name
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             git_email: git_email
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            owner: owner
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         };
@@ -611,10 +644,11 @@ pub fn render_starter_config_toml(config: &AppConfig) -> String {
     }
 
     if config.identities.is_empty() {
-        out.push_str("\n# Per-identity local Git commit authorship (applied on `nysh clone` & `nysh assign`):\n");
+        out.push_str("\n# Per-identity local Git commit authorship & default remote owner (`nysh clone`, `nysh assign`, `nysh remote`):\n");
         out.push_str("# [identities.github-personal]\n");
         out.push_str("# git_name = \"Your Name\"\n");
         out.push_str("# git_email = \"you@example.com\"\n");
+        out.push_str("# owner = \"your-username\"\n");
     } else {
         for (alias, profile) in &config.identities {
             out.push_str(&format!("\n[identities.{}]\n", toml_key(alias)));
@@ -623,6 +657,9 @@ pub fn render_starter_config_toml(config: &AppConfig) -> String {
             }
             if let Some(email) = &profile.git_email {
                 out.push_str(&format!("git_email = {}\n", toml_quote(email)));
+            }
+            if let Some(owner) = &profile.owner {
+                out.push_str(&format!("owner = {}\n", toml_quote(owner)));
             }
         }
     }

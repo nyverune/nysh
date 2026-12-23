@@ -209,7 +209,7 @@ impl CliOutput for DefaultIdentityInfo {
     }
 }
 
-/// Output returned by `profile` when inspecting or updating per-identity Git authorship.
+/// Output returned by `profile` when inspecting or updating per-identity Git authorship and remote owner.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityProfileInfo {
     /// SSH host alias.
@@ -218,19 +218,23 @@ pub struct IdentityProfileInfo {
     pub git_name: Option<String>,
     /// Configured local `git config user.email`.
     pub git_email: Option<String>,
+    /// Default Git host owner/namespace (e.g. GitHub username or org) used when adding remotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Whether this alias is currently `ssh.default_identity`.
     pub is_default: bool,
 }
 
 impl CliOutput for IdentityProfileInfo {
     fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
-        writeln!(writer, "ALIAS\tGIT_NAME\tGIT_EMAIL\tDEFAULT")?;
+        writeln!(writer, "ALIAS\tGIT_NAME\tGIT_EMAIL\tOWNER\tDEFAULT")?;
         writeln!(
             writer,
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             self.alias,
             self.git_name.as_deref().unwrap_or("-"),
             self.git_email.as_deref().unwrap_or("-"),
+            self.owner.as_deref().unwrap_or("-"),
             if self.is_default { "yes" } else { "no" }
         )
     }
@@ -238,10 +242,11 @@ impl CliOutput for IdentityProfileInfo {
     fn write_plain(&self, writer: &mut dyn io::Write) -> io::Result<()> {
         writeln!(
             writer,
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             self.alias,
             self.git_name.as_deref().unwrap_or("-"),
             self.git_email.as_deref().unwrap_or("-"),
+            self.owner.as_deref().unwrap_or("-"),
             if self.is_default { "default" } else { "-" }
         )
     }
