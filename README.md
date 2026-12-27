@@ -104,7 +104,7 @@ Or download an archive directly from [GitHub Releases](https://github.com/nyveru
 
 ```bash
 sha256sum -c checksums.txt --ignore-missing
-tar -xzf nysh-v0.3.2-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf nysh-v0.3.3-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ### From Source
@@ -175,7 +175,7 @@ nysh
 | `?` | Identities / Inspect / Repo | Open Quick Guide & Keyboard Shortcuts overlay |
 | `Ctrl+P` | Global | Open fuzzy `CommandPalette` |
 | `Ctrl+T` | Global | Toggle & persist Nyverune / Light theme |
-| `q` / `Ctrl+C` | Global | Confirm exit / immediate quit (cancels any active clone) |
+| `q` / `Esc` / `Ctrl+C` | Global | Confirm exit (`q`/`Esc` on Identities) / immediate quit (`Ctrl+C`, cancels any active clone) |
 
 ## Example: Multiple GitHub Accounts
 

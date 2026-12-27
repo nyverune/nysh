@@ -729,7 +729,7 @@ async fn tui_renders_identities_table_and_details_panel() {
     );
     assert!(snapshot.contains("ed25519"), "snapshot:\n{snapshot}");
     assert!(
-        snapshot.contains("[n] New") && snapshot.contains("[q] Quit"),
+        snapshot.contains("[n] New") && snapshot.contains("[q/Esc] Quit"),
         "missing centered bottom keybinds:\n{snapshot}"
     );
 
@@ -870,6 +870,38 @@ async fn tui_command_palette_switches_theme_and_quit_modal_exits() {
     assert_eq!(driver.runtime.overlays.len(), 1);
     assert!(!driver.should_quit());
 
+    driver.dispatch_event(&key(KeyCode::Char('y')));
+    assert!(driver.should_quit());
+}
+
+#[tokio::test]
+async fn tui_escape_prompts_exit_confirmation_and_supports_cancel_and_confirm() {
+    let env = TempSshEnv::new("tui_escape_quit");
+    let ctx = Arc::new(AppContext::new().with_service(env.service()));
+    let mut driver = NyshTuiDriver::new(ctx, env.config(), ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // `Esc` on Identities (with no active filter) opens Quit confirmation modal
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    assert!(!driver.should_quit());
+    let modal_snap = driver
+        .render_snapshot(100, 24)
+        .expect("quit modal snapshot");
+    assert!(
+        modal_snap.contains("Exit Nysh")
+            && modal_snap.contains("Are you sure you want to quit Nysh?"),
+        "expected quit confirmation modal:\n{modal_snap}"
+    );
+
+    // Pressing `Esc` again dismisses the modal and stays in Nysh
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert!(driver.runtime.overlays.is_empty());
+    assert!(!driver.should_quit());
+
+    // Pressing `Esc` re-opens the modal and `y` confirms exit
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.runtime.overlays.len(), 1);
     driver.dispatch_event(&key(KeyCode::Char('y')));
     assert!(driver.should_quit());
 }
@@ -2813,11 +2845,17 @@ async fn tui_onboarding_live_filter_help_modal_and_one_key_inspect_adopt() {
         "expected active filter banner:\n{committed}"
     );
     driver.dispatch_event(&key(KeyCode::Esc));
+    assert!(driver.runtime.overlays.is_empty());
     let cleared = driver.render_snapshot(100, 24).expect("cleared snap");
     assert!(
         cleared.contains("2 keys"),
         "expected cleared filter showing 2 keys:\n{cleared}"
     );
+
+    // Next `Esc` with no active filter prompts quit confirmation
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.runtime.overlays.len(), 1);
+    assert!(!driver.should_quit());
 }
 
 // -----------------------------------------------------------------------------

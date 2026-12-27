@@ -5,6 +5,11 @@ All notable changes to **Nysh** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] — 2026-12-27
+
+### Changed
+- **Confirm exit with `Esc` in the TUI**: pressing `Esc` on the main Identities view (when no live filter is active) now opens the focus-trapping **Exit Nysh** confirmation modal instead of doing nothing. Pressing `Esc` while a filter is active still clears the filter first, and pressing `Esc` inside the quit modal cancels and stays in Nysh.
+
 ## [0.3.2] — 2026-12-23
 
 ### Added

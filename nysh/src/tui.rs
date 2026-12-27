@@ -226,7 +226,7 @@ pub enum NyshShortcut {
     RefreshRepo,
     /// Open live search/filter bar on Identities view (`/`).
     StartFilter,
-    /// Clear active filter on Identities view (`Esc`).
+    /// Clear active filter on Identities view, or open quit confirmation when no filter is active (`Esc`).
     ClearFilter,
     /// Adopt highlighted untracked SSH key from Inspect view into Import form (`Enter` / `i`).
     AdoptUntrackedKey,
@@ -238,7 +238,7 @@ pub enum NyshShortcut {
     SubmitForm,
     /// Return to identities list (`Esc`).
     BackToList,
-    /// Open quit confirmation modal (`q`).
+    /// Open quit confirmation modal (`q` or `Esc` when no filter is active).
     RequestQuit,
     /// Immediate quit (`Ctrl+C` / `Ctrl+Q`).
     ForceQuit,
@@ -679,7 +679,7 @@ impl Component for ConfirmModal {
                     self.on_confirm.emit(());
                     return EventPropagation::Stop;
                 }
-                KeyCode::Char('n' | 'N') => {
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     self.on_cancel.emit(());
                     return EventPropagation::Stop;
                 }
@@ -1075,7 +1075,7 @@ pub enum NyshMsg {
     SetFilterQuery(String),
     /// Confirms active filter and returns focus to the identities table (`Enter`).
     CommitFilter,
-    /// Clears active filter query and closes filter bar (`Esc`).
+    /// Clears active filter query and closes filter bar, or opens quit confirmation when no filter is active (`Esc`).
     ClearFilter,
     /// Moves selection up among untracked keys in Inspect view.
     PrevUntrackedKey,
@@ -4051,7 +4051,8 @@ impl Component for NyshApp {
             }
             NyshMsg::ClearFilter => {
                 if !self.filter_active && self.filter_query.is_empty() {
-                    return ShouldRender::No;
+                    self.open_quit_confirmation(ctx);
+                    return ShouldRender::Yes;
                 }
                 self.filter_active = false;
                 self.filter_query.clear();
@@ -4208,7 +4209,7 @@ impl Component for NyshApp {
                 KeyHint::new("[k]", "Clone"),
                 KeyHint::new("[c]", "Copy"),
                 KeyHint::new("[?]", "Help"),
-                KeyHint::new("[q]", "Quit"),
+                KeyHint::new("[q/Esc]", "Quit"),
             ],
             NyshRoute::Create | NyshRoute::Import | NyshRoute::Profile => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
