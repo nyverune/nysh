@@ -17,7 +17,7 @@ use crate::domain::{
 use crate::git::{
     AddRemotePlan, AddRemoteRequest, CloneProgressTracker, CloneRepoResult, DiagnosticSeverity,
     GitRepoInspection, GitService, RemoteProtocol, RemoveRemotePlan, RepoAssignmentPlan,
-    detect_identity_from_url, parse_remote_url,
+    extract_remote_info, normalize_pasted_git_input, parse_remote_url,
 };
 use crate::prompt::{
     CliPromptPolicy, interactive_confirm_add_remote, interactive_confirm_assign,
@@ -235,7 +235,8 @@ pub fn validate_add_remote(input: &AddGitRemoteInput) -> Result<(), ValidationEr
     if let Some(url) = input.url.as_deref() {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
-            let parsed = parse_remote_url(trimmed);
+            let (normalized, _, _) = normalize_pasted_git_input(trimmed);
+            let parsed = parse_remote_url(&normalized);
             if parsed.protocol == RemoteProtocol::LocalOrOther || parsed.repo_path.trim().is_empty()
             {
                 errors.add(
@@ -285,7 +286,8 @@ pub fn validate_clone_repo(input: &CloneRepoInput) -> Result<(), ValidationError
             "Repository URL is required (e.g. git@github.com:owner/repo.git)",
         );
     } else {
-        let parsed = parse_remote_url(url);
+        let (normalized, _, _) = normalize_pasted_git_input(url);
+        let parsed = parse_remote_url(&normalized);
         if parsed.protocol == RemoteProtocol::LocalOrOther || parsed.repo_path.trim().is_empty() {
             errors.add(
                 "url",
@@ -1033,6 +1035,22 @@ pub async fn add_git_remote(
     let identities = ssh.list(None)?;
     let apply_authorship = !no_authorship;
 
+    // Support passing a full Git URL directly as positional `REPO` (e.g. `nysh remote git@ejemplo:owner/repo.git`)
+    let (repo, url) = match (&repo, &url) {
+        (Some(pos), None) => {
+            let (normalized, _, _) = normalize_pasted_git_input(pos);
+            let parsed = parse_remote_url(&normalized);
+            if parsed.protocol != RemoteProtocol::LocalOrOther
+                && !parsed.repo_path.trim().is_empty()
+            {
+                (None, Some(normalized))
+            } else {
+                (repo, url)
+            }
+        }
+        _ => (repo, url),
+    };
+
     let explicit_identity = identity
         .as_deref()
         .map(str::trim)
@@ -1043,7 +1061,7 @@ pub async fn add_git_remote(
     let (identity_arg, resolved_alias) = if let Some(explicit) = explicit_identity {
         (Some(explicit.clone()), Some(explicit))
     } else if let Some(from_url) =
-        url_trimmed.and_then(|raw| detect_identity_from_url(raw, &identities))
+        url_trimmed.and_then(|raw| extract_remote_info(raw, &identities, &config).identity_alias)
     {
         (Some(from_url.clone()), Some(from_url))
     } else if let Some(default_id) = config.default_identity() {
@@ -1215,7 +1233,8 @@ pub async fn clone_repo(
     let mut config = load_config_snapshot(ctx)?;
     let identities = ssh.list(None)?;
 
-    let trimmed_url = url.trim();
+    let (normalized_url, _, explicit_dest) = normalize_pasted_git_input(&url);
+    let trimmed_url = normalized_url.trim();
     let explicit_identity = identity
         .as_deref()
         .map(str::trim)
@@ -1224,7 +1243,9 @@ pub async fn clone_repo(
 
     let (identity_arg, resolved_alias) = if let Some(explicit) = explicit_identity {
         (Some(explicit.clone()), Some(explicit))
-    } else if let Some(from_url) = detect_identity_from_url(trimmed_url, &identities) {
+    } else if let Some(from_url) =
+        extract_remote_info(trimmed_url, &identities, &config).identity_alias
+    {
         (Some(from_url.clone()), Some(from_url))
     } else if let Some(default_id) = config.default_identity() {
         (None, Some(default_id.to_string()))
@@ -1301,6 +1322,7 @@ pub async fn clone_repo(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
+        .or(explicit_dest.as_deref())
         .map(std::path::PathBuf::from);
 
     let git_owned = git.clone();

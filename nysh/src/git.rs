@@ -154,7 +154,8 @@ fn parse_scheme_url(raw: &str, protocol: RemoteProtocol, after_scheme: &str) -> 
 /// `Host` alias as its SSH host (e.g. `git@nyverune:nyverune/nysh.git`).
 #[must_use]
 pub fn detect_identity_from_url(raw_url: &str, identities: &[SshIdentity]) -> Option<String> {
-    let parsed = parse_remote_url(raw_url);
+    let (normalized, _, _) = normalize_pasted_git_input(raw_url);
+    let parsed = parse_remote_url(&normalized);
     if !matches!(
         parsed.protocol,
         RemoteProtocol::SshScp | RemoteProtocol::SshUrl
@@ -165,7 +166,392 @@ pub fn detect_identity_from_url(raw_url: &str, identities: &[SshIdentity]) -> Op
     identities
         .iter()
         .find(|id| id.alias == host)
+        .or_else(|| {
+            identities
+                .iter()
+                .find(|id| id.alias.eq_ignore_ascii_case(host))
+        })
         .map(|id| id.alias.clone())
+}
+
+/// How an SSH identity alias was automatically matched from a Git remote URL.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityMatchSource {
+    /// Matched directly from the SSH URL host (e.g. `git@ejemplo:owner/repo.git` -> `ejemplo`).
+    SshAlias,
+    /// Matched from the repository owner/namespace against an identity's configured `owner` or alias.
+    Owner,
+    /// Matched because only a single configured identity targets the URL's `HostName`.
+    HostName,
+}
+
+/// Structured metadata automatically extracted from a pasted Git URL or CLI snippet
+/// (`git clone ...`, `git remote add ...`, SCP SSH, `ssh://`, or browser `https://` URL).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ExtractedRemoteInfo {
+    /// Normalized Git URL suitable for `git clone` / `git remote add`.
+    pub normalized_url: String,
+    /// Detected transport protocol, when a valid remote URL was recognized.
+    pub protocol: Option<RemoteProtocol>,
+    /// Extracted SSH/HTTP user (e.g. `"git"`).
+    pub user: Option<String>,
+    /// Extracted host or SSH alias (e.g. `"ejemplo"` or `"github.com"`).
+    pub host: Option<String>,
+    /// Extracted explicit port, if present.
+    pub port: Option<u16>,
+    /// Matched **valid** configured SSH identity alias (never populated with unknown/invalid aliases).
+    pub identity_alias: Option<String>,
+    /// How `identity_alias` was matched.
+    pub match_source: Option<IdentityMatchSource>,
+    /// Extracted repository owner or subgroup namespace (e.g. `"nyverune"` or `"org/subteam"`).
+    pub owner: Option<String>,
+    /// Extracted repository name without `.git` suffix (e.g. `"nyscope"`).
+    pub repo_name: Option<String>,
+    /// Extracted remote name if user pasted `git remote add <name> <url>`.
+    pub remote_name: Option<String>,
+    /// Suggested clone destination directory (explicit dir from `git clone <url> <dir>` or `repo_name`).
+    pub destination: Option<String>,
+}
+
+/// Normalizes pasted Git URLs or full shell snippets (`git clone ...`, `git remote add ...`,
+/// or browser URLs like `https://github.com/owner/repo/tree/main`) into
+/// `(normalized_url, optional_remote_name, optional_clone_destination)`.
+#[must_use]
+pub fn normalize_pasted_git_input(raw: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if trimmed.is_empty() {
+        return (String::new(), None, None);
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("git") {
+        // `git clone [flags...] <url> [dest]`
+        if tokens[1].eq_ignore_ascii_case("clone") {
+            let mut positionals = Vec::new();
+            let mut i = 2;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok == "--" {
+                    positionals.extend(tokens[i + 1..].iter().copied());
+                    break;
+                }
+                if tok.starts_with('-') {
+                    // Skip argument of common value-taking flags
+                    if matches!(
+                        tok,
+                        "-b" | "--branch"
+                            | "-o"
+                            | "--origin"
+                            | "--depth"
+                            | "-j"
+                            | "--jobs"
+                            | "-c"
+                            | "--config"
+                            | "--reference"
+                            | "--separate-git-dir"
+                            | "--filter"
+                    ) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                positionals.push(tok.trim_matches(|c| matches!(c, '"' | '\'' | '`')));
+                i += 1;
+            }
+            if let Some(&url_tok) = positionals.first() {
+                let normalized = strip_forge_web_suffix(url_tok);
+                let dest = positionals
+                    .get(1)
+                    .map(|d| (*d).to_string())
+                    .filter(|d| !d.is_empty());
+                return (normalized, None, dest);
+            }
+        }
+
+        // `git remote add [flags...] <name> <url>` or `git remote set-url [flags...] <name> <url>`
+        if tokens.len() >= 5
+            && tokens[1].eq_ignore_ascii_case("remote")
+            && (tokens[2].eq_ignore_ascii_case("add") || tokens[2].eq_ignore_ascii_case("set-url"))
+        {
+            let positionals: Vec<&str> = tokens[3..]
+                .iter()
+                .copied()
+                .filter(|t| !t.starts_with('-'))
+                .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '`')))
+                .collect();
+            if positionals.len() >= 2 {
+                let remote_name = positionals[0].to_string();
+                let normalized = strip_forge_web_suffix(positionals[1]);
+                return (normalized, Some(remote_name), None);
+            }
+        }
+    }
+
+    (strip_forge_web_suffix(trimmed), None, None)
+}
+
+fn strip_forge_web_suffix(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, after)) = trimmed
+        .strip_prefix("https://")
+        .map(|rest| ("https://", rest))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("http://")
+                .map(|rest| ("http://", rest))
+        })
+    else {
+        return trimmed.to_string();
+    };
+
+    // Strip query string and fragment
+    let without_query = after.split(['?', '#']).next().unwrap_or(after);
+    let Some((authority, path)) = without_query.split_once('/') else {
+        return trimmed.to_string();
+    };
+
+    let host_only = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h)
+        .to_ascii_lowercase();
+
+    let is_known_forge = matches!(
+        host_only.as_str(),
+        "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org"
+    );
+    if !is_known_forge {
+        return format!("{scheme}{authority}/{}", path.trim_end_matches('/'));
+    }
+
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 3 {
+        // GitLab uses `/-/` before web sections (supports nested subgroups)
+        if let Some(dash_idx) = segments.iter().position(|&s| s == "-")
+            && dash_idx >= 2
+        {
+            return format!("{scheme}{authority}/{}", segments[..dash_idx].join("/"));
+        }
+        // GitHub / Codeberg / Bitbucket web tabs after `<owner>/<repo>/...`
+        if matches!(
+            segments[2],
+            "tree"
+                | "blob"
+                | "commit"
+                | "commits"
+                | "issues"
+                | "pull"
+                | "pulls"
+                | "releases"
+                | "actions"
+                | "settings"
+                | "src"
+                | "branches"
+                | "tags"
+                | "wiki"
+                | "compare"
+                | "raw"
+        ) {
+            return format!("{scheme}{authority}/{}/{}", segments[0], segments[1]);
+        }
+    }
+
+    if path.ends_with('/') {
+        format!("{scheme}{authority}/{}", path.trim_end_matches('/'))
+    } else {
+        format!("{scheme}{authority}/{path}")
+    }
+}
+
+/// Extracts as much valid metadata as possible from `raw` (SSH alias, owner, repo name,
+/// destination folder, remote name, host, user, port) against the user's configured `identities`
+/// and `config`.
+///
+/// Guarantees that `identity_alias` is **only** populated when it corresponds to an actual
+/// configured `Host` alias in `identities`.
+#[must_use]
+pub fn extract_remote_info(
+    raw: &str,
+    identities: &[SshIdentity],
+    config: &AppConfig,
+) -> ExtractedRemoteInfo {
+    let (normalized_url, remote_name, explicit_dest) = normalize_pasted_git_input(raw);
+    if normalized_url.is_empty() {
+        return ExtractedRemoteInfo::default();
+    }
+
+    let parsed = parse_remote_url(&normalized_url);
+    if parsed.protocol == RemoteProtocol::LocalOrOther || parsed.repo_path.trim().is_empty() {
+        return ExtractedRemoteInfo {
+            normalized_url,
+            remote_name,
+            destination: explicit_dest,
+            ..Default::default()
+        };
+    }
+
+    let clean_path = parsed.repo_path.trim().trim_matches('/');
+    let (owner, repo_name) = match clean_path.rsplit_once('/') {
+        Some((prefix, leaf)) => {
+            let clean_owner = prefix.trim().trim_matches('/');
+            let clean_leaf = leaf.trim().strip_suffix(".git").unwrap_or(leaf.trim());
+            let owner = if is_valid_owner_namespace(clean_owner) {
+                Some(clean_owner.to_string())
+            } else {
+                None
+            };
+            let repo = if is_valid_repo_segment(clean_leaf) {
+                Some(clean_leaf.to_string())
+            } else {
+                None
+            };
+            (owner, repo)
+        }
+        None => {
+            let clean_leaf = clean_path.strip_suffix(".git").unwrap_or(clean_path);
+            let repo = if is_valid_repo_segment(clean_leaf) {
+                Some(clean_leaf.to_string())
+            } else {
+                None
+            };
+            (None, repo)
+        }
+    };
+
+    let (identity_alias, match_source) =
+        infer_valid_identity_from_parsed(&parsed, owner.as_deref(), identities, config);
+
+    let destination = explicit_dest.or_else(|| repo_name.clone());
+
+    ExtractedRemoteInfo {
+        normalized_url,
+        protocol: Some(parsed.protocol),
+        user: parsed.user,
+        host: parsed.host,
+        port: parsed.port,
+        identity_alias,
+        match_source,
+        owner,
+        repo_name,
+        remote_name,
+        destination,
+    }
+}
+
+fn infer_valid_identity_from_parsed(
+    parsed: &ParsedRemoteUrl,
+    url_owner: Option<&str>,
+    identities: &[SshIdentity],
+    config: &AppConfig,
+) -> (Option<String>, Option<IdentityMatchSource>) {
+    if identities.is_empty() {
+        return (None, None);
+    }
+
+    let host = parsed
+        .host
+        .as_deref()
+        .map(|h| h.strip_prefix("www.").unwrap_or(h));
+
+    // 1. Exact SSH host alias match (e.g. `git@ejemplo:nyverune/nyscope.git` -> `ejemplo` if valid)
+    if matches!(
+        parsed.protocol,
+        RemoteProtocol::SshScp | RemoteProtocol::SshUrl
+    ) && let Some(h) = host
+        && let Some(matched) = identities.iter().find(|id| id.alias == h).or_else(|| {
+            identities
+                .iter()
+                .find(|id| id.alias.eq_ignore_ascii_case(h))
+        })
+    {
+        return (
+            Some(matched.alias.clone()),
+            Some(IdentityMatchSource::SshAlias),
+        );
+    }
+
+    // 2. Owner/namespace match against configured identity profiles or alias stems
+    if let Some(raw_owner) = url_owner {
+        let primary_owner = raw_owner.split('/').next().unwrap_or(raw_owner);
+        let owner_matches: Vec<&SshIdentity> = identities
+            .iter()
+            .filter(|id| {
+                let profile = config.identity_profile(&id.alias);
+                let explicit_owner = profile
+                    .and_then(|p| p.owner.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if explicit_owner.is_some_and(|o| {
+                    o.eq_ignore_ascii_case(raw_owner) || o.eq_ignore_ascii_case(primary_owner)
+                }) {
+                    return true;
+                }
+                if id.alias.eq_ignore_ascii_case(primary_owner)
+                    || id.suggested_git_name().eq_ignore_ascii_case(primary_owner)
+                {
+                    return true;
+                }
+                profile
+                    .and_then(|p| p.git_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| is_valid_single_owner_slug(s))
+                    .is_some_and(|n| n.eq_ignore_ascii_case(primary_owner))
+            })
+            .collect();
+
+        if !owner_matches.is_empty() {
+            // Narrow to identities targeting the same HostName when applicable
+            let host_narrowed: Vec<&SshIdentity> = if let Some(h) = host {
+                let narrowed: Vec<&SshIdentity> = owner_matches
+                    .iter()
+                    .copied()
+                    .filter(|id| id.host_name.eq_ignore_ascii_case(h))
+                    .collect();
+                if narrowed.is_empty() {
+                    owner_matches
+                } else {
+                    narrowed
+                }
+            } else {
+                owner_matches
+            };
+
+            if host_narrowed.len() == 1 {
+                return (
+                    Some(host_narrowed[0].alias.clone()),
+                    Some(IdentityMatchSource::Owner),
+                );
+            }
+            if let Some(default_id) = config.default_identity()
+                && let Some(def_match) = host_narrowed.iter().find(|id| id.alias == default_id)
+            {
+                return (
+                    Some(def_match.alias.clone()),
+                    Some(IdentityMatchSource::Owner),
+                );
+            }
+        }
+    }
+
+    // 3. Unique HostName match (e.g. only one `gitlab.com` identity configured)
+    if let Some(h) = host {
+        let host_matches: Vec<&SshIdentity> = identities
+            .iter()
+            .filter(|id| id.host_name.eq_ignore_ascii_case(h))
+            .collect();
+        if host_matches.len() == 1 {
+            return (
+                Some(host_matches[0].alias.clone()),
+                Some(IdentityMatchSource::HostName),
+            );
+        }
+    }
+
+    (None, None)
 }
 
 /// Resolves the `(git_name, git_email)` to apply locally for `identity`, using:
@@ -208,7 +594,8 @@ pub fn rewrite_remote_url(
     target_alias: &str,
     ssh_user: &str,
 ) -> Result<String, AppError> {
-    let parsed = parse_remote_url(raw);
+    let (normalized, _, _) = normalize_pasted_git_input(raw);
+    let parsed = parse_remote_url(&normalized);
     let user = {
         let trimmed = ssh_user.trim();
         if trimmed.is_empty() { "git" } else { trimmed }
@@ -250,7 +637,11 @@ pub fn rewrite_remote_url(
 /// Infers the default target directory name from a Git repository URL.
 #[must_use]
 pub fn infer_repo_dir_name(raw: &str) -> Option<String> {
-    let parsed = parse_remote_url(raw);
+    let (normalized, _, explicit_dest) = normalize_pasted_git_input(raw);
+    if let Some(dest) = explicit_dest {
+        return Some(dest);
+    }
+    let parsed = parse_remote_url(&normalized);
     let candidate = parsed.repo_path.trim().trim_end_matches('/');
     let last_segment = candidate.rsplit(['/', '\\', ':']).next()?.trim();
     let stripped = last_segment.strip_suffix(".git").unwrap_or(last_segment);
@@ -1624,7 +2015,9 @@ impl GitService {
             .filter(|s| !s.is_empty())
         {
             Some(explicit) => (explicit.to_string(), false),
-            None => match explicit_url.and_then(|u| detect_identity_from_url(u, &identities)) {
+            None => match explicit_url
+                .and_then(|u| extract_remote_info(u, &identities, config).identity_alias)
+            {
                 Some(from_url) => (from_url, false),
                 None => match config.default_identity() {
                     Some(default_id) => (default_id.to_string(), true),
@@ -1972,7 +2365,7 @@ impl GitService {
             .filter(|s| !s.is_empty())
         {
             Some(explicit) => (explicit.to_string(), false),
-            None => match detect_identity_from_url(url, &identities) {
+            None => match extract_remote_info(url, &identities, config).identity_alias {
                 Some(from_url) => (from_url, false),
                 None => match config.default_identity() {
                     Some(default_id) => (default_id.to_string(), true),

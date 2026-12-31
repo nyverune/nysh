@@ -14,19 +14,21 @@ use nysh::config::{
 };
 use nysh::domain::{
     AuthStatus, SshService, classify_ssh_auth_output, ensure_identities_only_in_config,
-    find_duplicate_host_aliases, parse_ssh_config, recovery_hint_for_auth_failure,
-    remove_host_block, suggest_alias_from_key_path,
+    find_duplicate_host_aliases, infer_host_name_from_hint, parse_ssh_config,
+    recovery_hint_for_auth_failure, remove_host_block, suggest_alias_from_email,
+    suggest_alias_from_key_path,
 };
 use nysh::git::{
-    AddRemotePlan, CloneProgressTracker, GitService, RemoteProtocol, RemoveRemotePlan,
-    build_remote_url_for_identity, default_repo_name_from_root, detect_identity_from_url,
-    infer_repo_dir_name, parse_remote_url, resolve_identity_owner, rewrite_remote_url,
+    AddRemotePlan, CloneProgressTracker, GitService, IdentityMatchSource, RemoteProtocol,
+    RemoveRemotePlan, build_remote_url_for_identity, default_repo_name_from_root,
+    detect_identity_from_url, extract_remote_info, infer_repo_dir_name, parse_remote_url,
+    resolve_identity_owner, rewrite_remote_url,
 };
 use nysh::prompt::{
     CliPromptPolicy, prompt_confirm_add_remote, prompt_confirm_assign,
     prompt_confirm_remove_remote, prompt_missing_authorship, prompt_select_identity,
 };
-use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode};
+use nysh::tui::{NyshMsg, NyshRoute, NyshTuiDriver, ThemeMode, TuiClipboard};
 use std::io::Cursor;
 
 fn build_application(config: AppConfig, service: SshService) -> Application {
@@ -3391,4 +3393,312 @@ async fn tui_add_remote_multi_remote_selection_and_remove_remote_modal() {
     // 5. Pressing Esc once from Repo returns directly to Identities
     driver.dispatch_event(&key(KeyCode::Esc));
     assert_eq!(driver.current_route(), NyshRoute::Identities);
+}
+
+#[test]
+fn auto_extracts_valid_alias_owner_repo_and_hints_from_urls_and_paths() {
+    let env = TempSshEnv::new("auto_extract");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "ejemplo",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEjemplo ejemplo@nyverune.dev",
+    );
+    env.seed_identity(
+        "github-work",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWork dev@acme.example",
+    );
+    env.seed_identity(
+        "gitlab-main",
+        "gitlab.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGitLab dev@gitlab.example",
+    );
+
+    let mut cfg = env.config();
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.replace_identity_profile_full(
+        "github-work",
+        Some(String::from("Acme Dev")),
+        Some(String::from("dev@acme.example")),
+        Some(String::from("acme-corp")),
+    );
+
+    let identities = env.service().list(None).expect("list identities");
+
+    // 1. Exact valid SSH alias `ejemplo` in SCP syntax wins even when owner differs
+    let info = extract_remote_info("git@ejemplo:nyverune/nyscope.git", &identities, &cfg);
+    assert_eq!(info.identity_alias.as_deref(), Some("ejemplo"));
+    assert_eq!(info.match_source, Some(IdentityMatchSource::SshAlias));
+    assert_eq!(info.owner.as_deref(), Some("nyverune"));
+    assert_eq!(info.repo_name.as_deref(), Some("nyscope"));
+    assert_eq!(info.destination.as_deref(), Some("nyscope"));
+
+    // 2. Invalid/unconfigured SSH alias MUST NOT be placed into `identity_alias`
+    let invalid = extract_remote_info("git@noexiste:stranger/nyscope.git", &identities, &cfg);
+    assert_eq!(invalid.identity_alias, None);
+    assert_eq!(invalid.owner.as_deref(), Some("stranger"));
+    assert_eq!(invalid.repo_name.as_deref(), Some("nyscope"));
+    assert_eq!(invalid.destination.as_deref(), Some("nyscope"));
+
+    // 3. Browser HTTPS URL with `/tree/main` strips suffix & matches identity via configured `owner`
+    let browser = extract_remote_info(
+        "https://github.com/acme-corp/backend-api/tree/main",
+        &identities,
+        &cfg,
+    );
+    assert_eq!(
+        browser.normalized_url,
+        "https://github.com/acme-corp/backend-api"
+    );
+    assert_eq!(browser.identity_alias.as_deref(), Some("github-work"));
+    assert_eq!(browser.match_source, Some(IdentityMatchSource::Owner));
+    assert_eq!(browser.owner.as_deref(), Some("acme-corp"));
+    assert_eq!(browser.repo_name.as_deref(), Some("backend-api"));
+
+    // 4. Unique HostName match (`gitlab.com` has a single identity) + subgroup owner
+    let gitlab = extract_remote_info(
+        "https://gitlab.com/team/sub/service/-/issues",
+        &identities,
+        &cfg,
+    );
+    assert_eq!(gitlab.normalized_url, "https://gitlab.com/team/sub/service");
+    assert_eq!(gitlab.identity_alias.as_deref(), Some("gitlab-main"));
+    assert_eq!(gitlab.match_source, Some(IdentityMatchSource::HostName));
+    assert_eq!(gitlab.owner.as_deref(), Some("team/sub"));
+    assert_eq!(gitlab.repo_name.as_deref(), Some("service"));
+
+    // 5. Full pasted `git clone` and `git remote add` commands
+    let clone_cmd = extract_remote_info(
+        "git clone --depth 1 git@ejemplo:nyverune/nyscope.git my-nyscope",
+        &identities,
+        &cfg,
+    );
+    assert_eq!(clone_cmd.normalized_url, "git@ejemplo:nyverune/nyscope.git");
+    assert_eq!(clone_cmd.identity_alias.as_deref(), Some("ejemplo"));
+    assert_eq!(clone_cmd.destination.as_deref(), Some("my-nyscope"));
+
+    let remote_cmd = extract_remote_info(
+        "git remote add upstream git@ejemplo:nyverune/nyscope.git",
+        &identities,
+        &cfg,
+    );
+    assert_eq!(
+        remote_cmd.normalized_url,
+        "git@ejemplo:nyverune/nyscope.git"
+    );
+    assert_eq!(remote_cmd.remote_name.as_deref(), Some("upstream"));
+    assert_eq!(remote_cmd.identity_alias.as_deref(), Some("ejemplo"));
+    assert_eq!(remote_cmd.owner.as_deref(), Some("nyverune"));
+    assert_eq!(remote_cmd.repo_name.as_deref(), Some("nyscope"));
+
+    // 6. Alias, host, and email hint helpers
+    assert_eq!(infer_host_name_from_hint("gitlab-work"), Some("gitlab.com"));
+    assert_eq!(
+        infer_host_name_from_hint("bitbucket_org"),
+        Some("bitbucket.org")
+    );
+    assert_eq!(
+        infer_host_name_from_hint("codeberg-me"),
+        Some("codeberg.org")
+    );
+    assert_eq!(infer_host_name_from_hint("srht-dev"), Some("git.sr.ht"));
+    assert_eq!(
+        suggest_alias_from_key_path("~/.ssh/id_ed25519_gitlab_work"),
+        "gitlab-work"
+    );
+    assert_eq!(
+        suggest_alias_from_email("dev@company.com", "gitlab.com").as_deref(),
+        Some("gitlab-dev")
+    );
+}
+
+#[tokio::test]
+async fn tui_ctrl_c_v_x_clipboard_and_live_form_auto_extraction() {
+    let env = TempSshEnv::new("tui_clipboard_auto");
+    env.seed_identity(
+        "github-personal",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonal personal@nyverune.dev",
+    );
+    env.seed_identity(
+        "ejemplo",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEjemplo ejemplo@nyverune.dev",
+    );
+
+    let repo_dir = env.init_git_repo("local-proj", None);
+    let mut cfg = env.config();
+    cfg.set_default_identity(Some(String::from("github-personal")));
+    cfg.replace_identity_profile_full(
+        "ejemplo",
+        Some(String::from("Ejemplo Dev")),
+        Some(String::from("ejemplo@nyverune.dev")),
+        Some(String::from("ejemplo-org")),
+    );
+    save_config(&cfg).expect("save config");
+
+    let clipboard = TuiClipboard::memory_with("git@ejemplo:nyverune/nyscope.git");
+    let app_ctx = Arc::new(
+        AppContext::new()
+            .with_service(env.service())
+            .with_service(ConfigStore::new(cfg.clone()))
+            .with_service(GitService::with_working_dir(&repo_dir))
+            .with_service(CloneProgressTracker::new())
+            .with_service(clipboard.clone()),
+    );
+    let mut driver = NyshTuiDriver::new(app_ctx, cfg, ThemeMode::Nyverune);
+    driver.settle_async().await;
+
+    // 1. Ctrl+C on Identities view copies selected public key (without quitting!)
+    driver.dispatch_event(&key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(!driver.should_quit());
+    assert!(
+        clipboard
+            .get_text()
+            .contains("AAAAC3NzaC1lZDI1NTE5AAAAIPersonal"),
+        "clipboard should hold public key, got: {}",
+        clipboard.get_text()
+    );
+
+    // 2. Open Clone (`k`) and Ctrl+V paste `git@ejemplo:nyverune/nyscope.git`
+    clipboard.set_text("git@ejemplo:nyverune/nyscope.git");
+    driver.dispatch_event(&key(KeyCode::Char('k')));
+    assert_eq!(driver.current_route(), NyshRoute::Clone);
+
+    driver.dispatch_event(&key_mod(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let clone_snap = driver.render_snapshot(120, 26).expect("clone snap");
+    assert!(
+        clone_snap.contains("Preview: git@ejemplo:nyverune/nyscope.git"),
+        "expected valid alias `ejemplo` auto-extracted:\n{clone_snap}"
+    );
+    assert!(
+        clone_snap.contains("Author: Ejemplo Dev <ejemplo@nyverune.dev>"),
+        "expected authorship auto-updated from `ejemplo`:\n{clone_snap}"
+    );
+    assert!(
+        clone_snap.contains("Auto-detected alias `ejemplo` & folder `nyscope`"),
+        "expected auto-detect status message:\n{clone_snap}"
+    );
+
+    // Move focus to SSH Identity Alias field (`Down`) and Ctrl+C copies `ejemplo`
+    driver.dispatch_event(&key(KeyCode::Down));
+    clipboard.set_text("");
+    driver.dispatch_event(&key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(clipboard.get_text(), "ejemplo");
+    assert!(!driver.should_quit());
+
+    // Move focus to Destination field (`Down`) and Ctrl+C verifies `nyscope` was auto-filled!
+    driver.dispatch_event(&key(KeyCode::Down));
+    clipboard.set_text("");
+    driver.dispatch_event(&key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(clipboard.get_text(), "nyscope");
+
+    // Return to URL field (`Up`, `Up`), Ctrl+X cuts it, then Ctrl+V pastes an INVALID alias URL
+    driver.dispatch_event(&key(KeyCode::Up));
+    driver.dispatch_event(&key(KeyCode::Up));
+    clipboard.set_text("");
+    driver.dispatch_event(&key_mod(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert_eq!(clipboard.get_text(), "git@ejemplo:nyverune/nyscope.git");
+
+    clipboard.set_text("git@invalido:other/demo.git");
+    driver.dispatch_event(&key_mod(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let invalid_snap = driver.render_snapshot(120, 26).expect("invalid alias snap");
+    assert!(
+        !invalid_snap.contains("git@invalido:other/demo.git |"),
+        "invalid alias must NOT be used as SSH identity:\n{invalid_snap}"
+    );
+    assert!(
+        invalid_snap.contains("Preview: git@github-personal:other/demo.git"),
+        "should fall back to valid default identity `github-personal`:\n{invalid_snap}"
+    );
+
+    // 3. Return to Identities -> Open AddRemote via Repo (`g` then `n`) and paste `git remote add`
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    driver.dispatch_event(&key(KeyCode::Char('g')));
+    driver.settle_async().await;
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    assert_eq!(driver.current_route(), NyshRoute::AddRemote);
+    driver.send_msg(NyshMsg::SetRemoteUrl(String::from(
+        "git remote add upstream git@ejemplo:nyverune/nyscope.git",
+    )));
+    let remote_snap = driver.render_snapshot(120, 28).expect("remote auto snap");
+    assert!(
+        remote_snap.contains("Preview: upstream -> git@ejemplo:nyverune/nyscope.git"),
+        "expected upstream + ejemplo + nyverune/nyscope extracted:\n{remote_snap}"
+    );
+
+    // 4. Create form auto-infers HostName from alias (`gitlab-work` -> `gitlab.com`)
+    driver.dispatch_event(&key(KeyCode::Esc));
+    driver.dispatch_event(&key(KeyCode::Esc));
+    assert_eq!(driver.current_route(), NyshRoute::Identities);
+    driver.dispatch_event(&key(KeyCode::Char('n')));
+    assert_eq!(driver.current_route(), NyshRoute::Create);
+    driver.send_msg(NyshMsg::SetAlias(String::from("gitlab-work")));
+    let create_snap = driver.render_snapshot(110, 24).expect("create auto snap");
+    assert!(
+        create_snap.contains("gitlab.com"),
+        "expected gitlab.com inferred from gitlab-work:\n{create_snap}"
+    );
+
+    // 5. Import form auto-infers alias and HostName from key path
+    driver.dispatch_event(&key(KeyCode::Esc));
+    driver.dispatch_event(&key(KeyCode::Char('i')));
+    assert_eq!(driver.current_route(), NyshRoute::Import);
+    driver.send_msg(NyshMsg::SetImportKeyPath(String::from(
+        "~/.ssh/id_ed25519_gitlab_corp",
+    )));
+    let import_snap = driver.render_snapshot(110, 24).expect("import auto snap");
+    assert!(
+        import_snap.contains("gitlab-corp") && import_snap.contains("gitlab.com"),
+        "expected gitlab-corp and gitlab.com inferred from key path:\n{import_snap}"
+    );
+}
+
+#[tokio::test]
+async fn cli_remote_accepts_full_url_positionally_and_auto_detects_valid_alias() {
+    let env = TempSshEnv::new("cli_remote_pos_url");
+    env.seed_identity(
+        "ejemplo",
+        "github.com",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEjemplo ejemplo@nyverune.dev",
+    );
+    let repo_dir = env.init_git_repo("nyscope", None);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = build_application_with_git(
+        env.config(),
+        env.service(),
+        GitService::with_working_dir(&repo_dir),
+    )
+    .run_with_args_and_io(
+        [
+            "nysh",
+            "--format",
+            "table",
+            "remote",
+            "git@ejemplo:nyverune/nyscope.git",
+            "--yes",
+        ],
+        false,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(
+        read_git_value(&repo_dir, &["remote", "get-url", "origin"]),
+        "git@ejemplo:nyverune/nyscope.git"
+    );
 }

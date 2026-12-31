@@ -23,28 +23,32 @@ use crate::actions::{
 use crate::config::{AppConfig, ConfigStore};
 use crate::domain::{
     AuthCheckResult, AuthStatus, DefaultIdentityInfo, IdentityList, IdentityProfileInfo,
-    RemovedIdentity, SshIdentity, SshInspection, SshService, recovery_hint_for_auth_failure,
+    RemovedIdentity, SshIdentity, SshInspection, SshService, infer_host_name_from_hint,
+    inspect_key_file_hint, recovery_hint_for_auth_failure, suggest_alias_from_email,
     suggest_alias_from_key_path,
 };
 use crate::git::{
     AddRemotePlan, CloneProgressSnapshot, CloneProgressTracker, CloneRepoResult,
-    DiagnosticSeverity, GitRemoteInfo, GitRepoInspection, GitService, RemoveRemotePlan,
-    RepoAssignmentPlan, build_remote_url_for_identity, default_repo_name_from_root,
+    DiagnosticSeverity, GitRemoteInfo, GitRepoInspection, GitService, IdentityMatchSource,
+    RemoteProtocol, RemoveRemotePlan, RepoAssignmentPlan, build_remote_url_for_identity,
+    default_repo_name_from_root, extract_remote_info, parse_remote_url,
     resolve_identity_authorship, resolve_identity_owner, rewrite_remote_url,
 };
 use crate::prompt::CliPromptPolicy;
-use nyrui::crossterm::event;
+use nyrui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use nyrui::crossterm::execute;
 use nyrui::prelude::*;
 use nyrui::ratatui::Terminal;
 use nyrui::ratatui::backend::CrosstermBackend;
 use nyrui::ratatui::buffer::Buffer;
 use nyrui::ratatui::layout::Flex;
 use nyrui::ratatui::style::{Modifier, Style};
+use nyrui::widgets::{TextInputComponent, TextInputMsg};
 use std::cell::Cell;
 use std::io;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // -----------------------------------------------------------------------------
@@ -286,9 +290,13 @@ impl NyshShortcut {
 pub fn build_keymap() -> Keymap<NyshShortcut> {
     CommandPalette::default_keymap(NyshShortcut::OpenPalette)
         .bind_in(KeyScope::Global, "ctrl+t", NyshShortcut::ToggleTheme)
-        .bind_in(KeyScope::Global, "ctrl+c", NyshShortcut::ForceQuit)
         .bind_in(KeyScope::Global, "ctrl+q", NyshShortcut::ForceQuit)
         // Identities view
+        .bind_in(
+            KeyScope::View(NyshRoute::Identities.view_scope()),
+            "ctrl+c",
+            NyshShortcut::CopyPublicKey,
+        )
         .bind_in(
             KeyScope::View(NyshRoute::Identities.view_scope()),
             "n",
@@ -469,6 +477,11 @@ pub fn build_keymap() -> Keymap<NyshShortcut> {
         .bind_in(
             KeyScope::View(NyshRoute::Repo.view_scope()),
             "c",
+            NyshShortcut::CopyRemoteUrl,
+        )
+        .bind_in(
+            KeyScope::View(NyshRoute::Repo.view_scope()),
+            "ctrl+c",
             NyshShortcut::CopyRemoteUrl,
         )
         .bind_in(
@@ -832,7 +845,11 @@ impl Component for HelpModalComponent {
                     )
                     .child_with(
                         Constraint::Length(1),
-                        row("[Ctrl+P/T]", "Open fuzzy Command Palette / toggle & save theme"),
+                        row("[Ctrl+C/V]", "Copy / paste in inputs (Ctrl+X cuts; Ctrl+C copies key/URL)"),
+                    )
+                    .child_with(
+                        Constraint::Length(1),
+                        row("[Ctrl+P/T]", "Open fuzzy Command Palette / toggle & save theme (Ctrl+Q quit)"),
                     )
                     .child(Spacer::length(1))
                     .child_with(
@@ -855,6 +872,155 @@ impl Component for HelpModalComponent {
 // -----------------------------------------------------------------------------
 // 4. Root Nysh TUI Component (`NyshApp`)
 // -----------------------------------------------------------------------------
+
+/// Optional clipboard service registered in [`AppContext`] for deterministic TUI testing.
+///
+/// When absent from [`AppContext`], Nysh uses `arboard` (with Wayland `wayland-data-control`
+/// support) and falls back to native OS clipboard utilities (`wl-copy`/`wl-paste`, `xclip`/`xsel`).
+#[derive(Clone, Debug)]
+pub struct TuiClipboard {
+    storage: Arc<Mutex<String>>,
+}
+
+impl TuiClipboard {
+    /// Creates an empty in-memory clipboard service for tests.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self::memory_with("")
+    }
+
+    /// Creates an in-memory clipboard service pre-seeded with `initial`.
+    #[must_use]
+    pub fn memory_with(initial: impl Into<String>) -> Self {
+        Self {
+            storage: Arc::new(Mutex::new(initial.into())),
+        }
+    }
+
+    /// Reads the stored text.
+    #[must_use]
+    pub fn get_text(&self) -> String {
+        self.storage
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replaces the stored text.
+    pub fn set_text(&self, text: impl Into<String>) {
+        if let Ok(mut guard) = self.storage.lock() {
+            *guard = text.into();
+        }
+    }
+}
+
+fn system_clipboard_get(app_ctx: Option<&Arc<AppContext>>) -> Result<String, String> {
+    if let Some(cb) = app_ctx.and_then(|ctx| ctx.service::<TuiClipboard>()) {
+        return Ok(cb.get_text());
+    }
+    if let Ok(mut cb) = arboard::Clipboard::new()
+        && let Ok(text) = cb.get_text()
+    {
+        return Ok(text);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        let try_cmd = |program: &str, args: &[&str]| -> Option<String> {
+            let output = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(text) = try_cmd("wl-paste", &["--no-newline"])
+        {
+            return Ok(text);
+        }
+        if let Some(text) = try_cmd("xclip", &["-selection", "clipboard", "-o"])
+            .or_else(|| try_cmd("xsel", &["--clipboard", "--output"]))
+            .or_else(|| try_cmd("wl-paste", &["--no-newline"]))
+        {
+            return Ok(text);
+        }
+    }
+    Err(String::from("clipboard unavailable"))
+}
+
+fn system_clipboard_set(app_ctx: Option<&Arc<AppContext>>, text: &str) -> Result<(), String> {
+    if let Some(cb) = app_ctx.and_then(|ctx| ctx.service::<TuiClipboard>()) {
+        cb.set_text(text);
+        return Ok(());
+    }
+    if let Ok(mut cb) = arboard::Clipboard::new()
+        && cb.set_text(text.to_string()).is_ok()
+    {
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let try_write = |program: &str, args: &[&str]| -> bool {
+            let Ok(mut child) = Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            child.wait().is_ok_and(|s| s.success())
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && try_write("wl-copy", &[]) {
+            return Ok(());
+        }
+        if try_write("xclip", &["-selection", "clipboard"])
+            || try_write("xsel", &["--clipboard", "--input"])
+            || try_write("wl-copy", &[])
+        {
+            return Ok(());
+        }
+    }
+    Err(String::from("clipboard unavailable"))
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct CloneAutoFlags {
+    identity_edited: bool,
+    destination_edited: bool,
+    git_name_edited: bool,
+    git_email_edited: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct RemoteAutoFlags {
+    name_edited: bool,
+    identity_edited: bool,
+    owner_edited: bool,
+    repo_edited: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct CreateAutoFlags {
+    alias_edited: bool,
+    host_name_edited: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct ImportAutoFlags {
+    alias_edited: bool,
+    host_name_edited: bool,
+}
 
 /// Shared observable status handle updated by [`NyshApp`] for driver inspection.
 #[derive(Clone, Debug, Default)]
@@ -1093,6 +1259,8 @@ pub enum NyshMsg {
     CancelQuit,
     /// Opens fuzzy [`CommandPalette`] (`Ctrl+P`).
     OpenPalette,
+    /// Updates the status bar notification message.
+    SetStatusMessage(String),
     /// Switches between Nyverune and Light themes at runtime.
     ToggleTheme,
     /// Exits the interactive TUI loop.
@@ -1125,6 +1293,10 @@ pub struct NyshApp {
     add_remote_form: FormState<AddGitRemoteInput>,
     clone_form: FormState<CloneRepoInput>,
     profile_form: FormState<ConfigureIdentityProfileInput>,
+    create_auto: CreateAutoFlags,
+    import_auto: ImportAutoFlags,
+    remote_auto: RemoteAutoFlags,
+    clone_auto: CloneAutoFlags,
     inspection: Option<SshInspection>,
     repo_inspection: Option<GitRepoInspection>,
     repo_remote_index: usize,
@@ -2933,6 +3105,10 @@ impl Component for NyshApp {
             add_remote_form,
             clone_form,
             profile_form,
+            create_auto: CreateAutoFlags::default(),
+            import_auto: ImportAutoFlags::default(),
+            remote_auto: RemoteAutoFlags::default(),
+            clone_auto: CloneAutoFlags::default(),
             inspection: None,
             repo_inspection: None,
             repo_remote_index: 0,
@@ -3006,7 +3182,7 @@ impl Component for NyshApp {
                 }
                 let text = selected.public_key.clone();
                 let alias = selected.alias.clone();
-                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+                match system_clipboard_set(ctx.app_context().as_ref(), &text) {
                     Ok(()) => {
                         self.status_message =
                             SharedStr::from(format!("Copied `{alias}` public key to clipboard"));
@@ -3091,6 +3267,7 @@ impl Component for NyshApp {
             }
             NyshMsg::OpenCreateView => {
                 self.form.reset();
+                self.create_auto = CreateAutoFlags::default();
                 let default_algo = if self.config.ssh.key_type.trim().is_empty() {
                     String::from("ed25519")
                 } else {
@@ -3109,6 +3286,7 @@ impl Component for NyshApp {
             }
             NyshMsg::OpenImportView => {
                 self.import_form.reset();
+                self.import_auto = ImportAutoFlags::default();
                 let _ = self.router.push(NyshRoute::Import);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::Static("Importing existing SSH key");
@@ -3342,7 +3520,7 @@ impl Component for NyshApp {
                     self.status_message = SharedStr::Static("No Git remote selected to copy");
                     return ShouldRender::Yes;
                 };
-                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(remote.url.clone())) {
+                match system_clipboard_set(ctx.app_context().as_ref(), &remote.url) {
                     Ok(()) => {
                         self.status_message = SharedStr::from(format!(
                             "Copied `{}` remote URL to clipboard",
@@ -3422,6 +3600,7 @@ impl Component for NyshApp {
                 self.add_remote_form = FormState::new(initial)
                     .with_trigger(ValidationTrigger::OnSubmit)
                     .with_fields(&["name", "identity", "owner", "repo", "url"]);
+                self.remote_auto = RemoteAutoFlags::default();
                 let _ = self.router.push(NyshRoute::AddRemote);
                 self.status.route.set(*self.router.current());
                 self.status_message = if needs_init {
@@ -3432,12 +3611,14 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetRemoteName(val) => {
+                self.remote_auto.name_edited = !val.trim().is_empty();
                 self.add_remote_form
                     .set_field("name", |v| &v.name, |v| &mut v.name, val);
                 ShouldRender::Yes
             }
             NyshMsg::SetRemoteIdentity(val) => {
                 let trimmed = val.trim().to_string();
+                self.remote_auto.identity_edited = !trimmed.is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.add_remote_form.set_field(
                     "identity",
@@ -3445,7 +3626,9 @@ impl Component for NyshApp {
                     |v| &mut v.identity,
                     opt,
                 );
-                if let Some(matched) = self.identities.iter().find(|id| id.alias == trimmed) {
+                if !self.remote_auto.owner_edited
+                    && let Some(matched) = self.identities.iter().find(|id| id.alias == trimmed)
+                {
                     let auto_owner = resolve_identity_owner(matched, &self.config, None);
                     self.add_remote_form.set_field(
                         "owner",
@@ -3457,21 +3640,154 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetRemoteOwner(val) => {
+                self.remote_auto.owner_edited = !val.trim().is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.add_remote_form
                     .set_field("owner", |v| &v.owner, |v| &mut v.owner, opt);
                 ShouldRender::Yes
             }
             NyshMsg::SetRemoteRepoName(val) => {
+                let info = extract_remote_info(&val, &self.identities, &self.config);
+                if info.protocol.is_some() && info.repo_name.is_some() {
+                    // User pasted a full Git URL or `git remote add ...` snippet into the Repo field
+                    if !self.remote_auto.name_edited
+                        && let Some(rname) = &info.remote_name
+                    {
+                        self.add_remote_form.set_field(
+                            "name",
+                            |v| &v.name,
+                            |v| &mut v.name,
+                            rname.clone(),
+                        );
+                    }
+                    if !self.remote_auto.identity_edited
+                        && let Some(alias) = &info.identity_alias
+                    {
+                        self.add_remote_form.set_field(
+                            "identity",
+                            |v| &v.identity,
+                            |v| &mut v.identity,
+                            Some(alias.clone()),
+                        );
+                    }
+                    if !self.remote_auto.owner_edited
+                        && let Some(owner) = &info.owner
+                    {
+                        self.add_remote_form.set_field(
+                            "owner",
+                            |v| &v.owner,
+                            |v| &mut v.owner,
+                            Some(owner.clone()),
+                        );
+                    }
+                    self.add_remote_form.set_field(
+                        "repo",
+                        |v| &v.repo,
+                        |v| &mut v.repo,
+                        info.repo_name.clone(),
+                    );
+                    let mut parts = Vec::new();
+                    if let Some(alias) = &info.identity_alias {
+                        parts.push(format!("alias `{alias}`"));
+                    }
+                    if let Some(owner) = &info.owner {
+                        parts.push(format!("owner `{owner}`"));
+                    }
+                    if let Some(repo) = &info.repo_name {
+                        parts.push(format!("repo `{repo}`"));
+                    }
+                    if !parts.is_empty() {
+                        self.status_message = SharedStr::from(format!(
+                            "Auto-extracted {} from URL",
+                            parts.join(", ")
+                        ));
+                    }
+                    return ShouldRender::Yes;
+                }
+                self.remote_auto.repo_edited = !val.trim().is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.add_remote_form
                     .set_field("repo", |v| &v.repo, |v| &mut v.repo, opt);
                 ShouldRender::Yes
             }
             NyshMsg::SetRemoteUrl(val) => {
-                let opt = if val.is_empty() { None } else { Some(val) };
+                let info = extract_remote_info(&val, &self.identities, &self.config);
+                let stored_url = if val.is_empty() {
+                    None
+                } else if info.protocol.is_some() && info.normalized_url != val.trim() {
+                    Some(info.normalized_url.clone())
+                } else {
+                    Some(val)
+                };
                 self.add_remote_form
-                    .set_field("url", |v| &v.url, |v| &mut v.url, opt);
+                    .set_field("url", |v| &v.url, |v| &mut v.url, stored_url);
+
+                if !self.remote_auto.name_edited
+                    && let Some(rname) = &info.remote_name
+                {
+                    self.add_remote_form.set_field(
+                        "name",
+                        |v| &v.name,
+                        |v| &mut v.name,
+                        rname.clone(),
+                    );
+                }
+
+                if !self.remote_auto.identity_edited {
+                    let next_identity = info.identity_alias.clone().or_else(|| {
+                        self.config
+                            .default_identity()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| self.selected_identity().map(|id| id.alias.clone()))
+                    });
+                    self.add_remote_form.set_field(
+                        "identity",
+                        |v| &v.identity,
+                        |v| &mut v.identity,
+                        next_identity,
+                    );
+                }
+
+                if !self.remote_auto.owner_edited
+                    && let Some(owner) = &info.owner
+                {
+                    self.add_remote_form.set_field(
+                        "owner",
+                        |v| &v.owner,
+                        |v| &mut v.owner,
+                        Some(owner.clone()),
+                    );
+                }
+
+                if !self.remote_auto.repo_edited
+                    && let Some(repo) = &info.repo_name
+                {
+                    self.add_remote_form.set_field(
+                        "repo",
+                        |v| &v.repo,
+                        |v| &mut v.repo,
+                        Some(repo.clone()),
+                    );
+                }
+
+                if info.protocol.is_some() {
+                    let mut parts = Vec::new();
+                    if let Some(alias) = &info.identity_alias {
+                        parts.push(format!("alias `{alias}`"));
+                    }
+                    if let Some(owner) = &info.owner {
+                        parts.push(format!("owner `{owner}`"));
+                    }
+                    if let Some(repo) = &info.repo_name {
+                        parts.push(format!("repo `{repo}`"));
+                    }
+                    if !parts.is_empty() {
+                        self.status_message = SharedStr::from(format!(
+                            "Auto-extracted {} from URL",
+                            parts.join(", ")
+                        ));
+                    }
+                }
                 ShouldRender::Yes
             }
             NyshMsg::SubmitAddRemote => match self.add_remote_form.submit() {
@@ -3616,40 +3932,129 @@ impl Component for NyshApp {
                 self.clone_form = FormState::new(initial)
                     .with_trigger(ValidationTrigger::OnSubmit)
                     .with_fields(&["url", "identity", "destination", "git_name", "git_email"]);
+                self.clone_auto = CloneAutoFlags::default();
                 let _ = self.router.push(NyshRoute::Clone);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::Static("Cloning repository with SSH identity");
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneUrl(val) => {
+                let info = extract_remote_info(&val, &self.identities, &self.config);
+                let stored_url = if info.protocol.is_some() && info.normalized_url != val.trim() {
+                    info.normalized_url.clone()
+                } else {
+                    val
+                };
                 self.clone_form
-                    .set_field("url", |v| &v.url, |v| &mut v.url, val);
+                    .set_field("url", |v| &v.url, |v| &mut v.url, stored_url);
+
+                // Auto-fill SSH identity alias ONLY when a valid configured alias matches
+                if !self.clone_auto.identity_edited {
+                    let next_identity = info.identity_alias.clone().or_else(|| {
+                        self.config
+                            .default_identity()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| self.selected_identity().map(|id| id.alias.clone()))
+                    });
+                    self.clone_form.set_field(
+                        "identity",
+                        |v| &v.identity,
+                        |v| &mut v.identity,
+                        next_identity.clone(),
+                    );
+                    if let Some(alias) = next_identity.as_deref()
+                        && let Some(matched) = self.identities.iter().find(|id| id.alias == alias)
+                    {
+                        let (auto_name, auto_email) =
+                            resolve_identity_authorship(matched, &self.config, None, None);
+                        if !self.clone_auto.git_name_edited {
+                            self.clone_form.set_field(
+                                "git_name",
+                                |v| &v.git_name,
+                                |v| &mut v.git_name,
+                                auto_name,
+                            );
+                        }
+                        if !self.clone_auto.git_email_edited {
+                            self.clone_form.set_field(
+                                "git_email",
+                                |v| &v.git_email,
+                                |v| &mut v.git_email,
+                                auto_email,
+                            );
+                        }
+                    }
+                }
+
+                // Auto-fill destination directory from URL repo name or `git clone <url> <dir>`
+                if !self.clone_auto.destination_edited {
+                    self.clone_form.set_field(
+                        "destination",
+                        |v| &v.destination,
+                        |v| &mut v.destination,
+                        info.destination.clone(),
+                    );
+                }
+
+                if info.protocol.is_some() {
+                    let alias_part = info.identity_alias.as_deref().map(|a| {
+                        let via = match info.match_source {
+                            Some(IdentityMatchSource::SshAlias) => "",
+                            Some(IdentityMatchSource::Owner) => " (by owner)",
+                            Some(IdentityMatchSource::HostName) => " (by host)",
+                            None => "",
+                        };
+                        format!("alias `{a}`{via}")
+                    });
+                    let dest_part = info.destination.as_deref().map(|d| format!("folder `{d}`"));
+                    match (alias_part, dest_part) {
+                        (Some(a), Some(d)) => {
+                            self.status_message =
+                                SharedStr::from(format!("Auto-detected {a} & {d} from URL"));
+                        }
+                        (Some(a), None) => {
+                            self.status_message =
+                                SharedStr::from(format!("Auto-detected {a} from URL"));
+                        }
+                        (None, Some(d)) => {
+                            self.status_message =
+                                SharedStr::from(format!("Auto-detected {d} from URL"));
+                        }
+                        (None, None) => {}
+                    }
+                }
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneIdentity(val) => {
                 let trimmed = val.trim().to_string();
+                self.clone_auto.identity_edited = !trimmed.is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.clone_form
                     .set_field("identity", |v| &v.identity, |v| &mut v.identity, opt);
                 if let Some(matched) = self.identities.iter().find(|id| id.alias == trimmed) {
                     let (auto_name, auto_email) =
                         resolve_identity_authorship(matched, &self.config, None, None);
-                    self.clone_form.set_field(
-                        "git_name",
-                        |v| &v.git_name,
-                        |v| &mut v.git_name,
-                        auto_name,
-                    );
-                    self.clone_form.set_field(
-                        "git_email",
-                        |v| &v.git_email,
-                        |v| &mut v.git_email,
-                        auto_email,
-                    );
+                    if !self.clone_auto.git_name_edited {
+                        self.clone_form.set_field(
+                            "git_name",
+                            |v| &v.git_name,
+                            |v| &mut v.git_name,
+                            auto_name,
+                        );
+                    }
+                    if !self.clone_auto.git_email_edited {
+                        self.clone_form.set_field(
+                            "git_email",
+                            |v| &v.git_email,
+                            |v| &mut v.git_email,
+                            auto_email,
+                        );
+                    }
                 }
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneDestination(val) => {
+                self.clone_auto.destination_edited = !val.trim().is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.clone_form.set_field(
                     "destination",
@@ -3660,12 +4065,14 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneGitName(val) => {
+                self.clone_auto.git_name_edited = !val.trim().is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.clone_form
                     .set_field("git_name", |v| &v.git_name, |v| &mut v.git_name, opt);
                 ShouldRender::Yes
             }
             NyshMsg::SetCloneGitEmail(val) => {
+                self.clone_auto.git_email_edited = !val.trim().is_empty();
                 let opt = if val.is_empty() { None } else { Some(val) };
                 self.clone_form
                     .set_field("git_email", |v| &v.git_email, |v| &mut v.git_email, opt);
@@ -3853,13 +4260,43 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetAlias(val) => {
+                self.create_auto.alias_edited = !val.trim().is_empty();
+                if !self.create_auto.host_name_edited
+                    && let Some(inferred_host) = infer_host_name_from_hint(&val)
+                {
+                    self.form.set_field(
+                        "host_name",
+                        |v| &v.host_name,
+                        |v| &mut v.host_name,
+                        inferred_host.to_string(),
+                    );
+                    self.status_message = SharedStr::from(format!(
+                        "Auto-detected HostName `{inferred_host}` from alias"
+                    ));
+                }
                 self.form
                     .set_field("alias", |v| &v.alias, |v| &mut v.alias, val);
                 ShouldRender::Yes
             }
             NyshMsg::SetHostName(val) => {
-                self.form
-                    .set_field("host_name", |v| &v.host_name, |v| &mut v.host_name, val);
+                let mut clean_host = val;
+                let parsed = parse_remote_url(&clean_host);
+                if parsed.protocol != RemoteProtocol::LocalOrOther
+                    && let Some(host) = parsed.host
+                {
+                    clean_host = host;
+                    if let Some(user) = parsed.user {
+                        self.form
+                            .set_field("user", |v| &v.user, |v| &mut v.user, user);
+                    }
+                }
+                self.create_auto.host_name_edited = !clean_host.trim().is_empty();
+                self.form.set_field(
+                    "host_name",
+                    |v| &v.host_name,
+                    |v| &mut v.host_name,
+                    clean_host,
+                );
                 ShouldRender::Yes
             }
             NyshMsg::SetUser(val) => {
@@ -3868,6 +4305,13 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetEmail(val) => {
+                if !self.create_auto.alias_edited
+                    && let Some(suggested) =
+                        suggest_alias_from_email(&val, &self.form.values().host_name)
+                {
+                    self.form
+                        .set_field("alias", |v| &v.alias, |v| &mut v.alias, suggested);
+                }
                 self.form
                     .set_field("email", |v| &v.email, |v| &mut v.email, val);
                 ShouldRender::Yes
@@ -3920,21 +4364,77 @@ impl Component for NyshApp {
                 ShouldRender::Yes
             }
             NyshMsg::SetImportAlias(val) => {
+                self.import_auto.alias_edited = !val.trim().is_empty();
+                if !self.import_auto.host_name_edited
+                    && let Some(inferred_host) = infer_host_name_from_hint(&val)
+                {
+                    self.import_form.set_field(
+                        "host_name",
+                        |v| &v.host_name,
+                        |v| &mut v.host_name,
+                        inferred_host.to_string(),
+                    );
+                }
                 self.import_form
                     .set_field("alias", |v| &v.alias, |v| &mut v.alias, val);
                 ShouldRender::Yes
             }
             NyshMsg::SetImportKeyPath(val) => {
+                let mut suggested_alias = None;
+                if !self.import_auto.alias_edited && !val.trim().is_empty() {
+                    let suggested = suggest_alias_from_key_path(&val);
+                    suggested_alias = Some(suggested.clone());
+                    self.import_form
+                        .set_field("alias", |v| &v.alias, |v| &mut v.alias, suggested);
+                }
+                if !self.import_auto.host_name_edited
+                    && let Some(host) = infer_host_name_from_hint(&val).or_else(|| {
+                        suggested_alias
+                            .as_deref()
+                            .and_then(infer_host_name_from_hint)
+                    })
+                {
+                    self.import_form.set_field(
+                        "host_name",
+                        |v| &v.host_name,
+                        |v| &mut v.host_name,
+                        host.to_string(),
+                    );
+                }
+                if let Some((algo, maybe_email)) =
+                    inspect_key_file_hint(&val, &self.config.resolved_ssh_dir())
+                {
+                    let detail = match maybe_email {
+                        Some(email) => format!("Detected {algo} key ({email})"),
+                        None => format!("Detected {algo} key"),
+                    };
+                    self.status_message = match &suggested_alias {
+                        Some(alias) => SharedStr::from(format!("{detail} — alias `{alias}`")),
+                        None => SharedStr::from(detail),
+                    };
+                }
                 self.import_form
                     .set_field("key_path", |v| &v.key_path, |v| &mut v.key_path, val);
                 ShouldRender::Yes
             }
             NyshMsg::SetImportHostName(val) => {
+                let mut clean_host = val;
+                let parsed = parse_remote_url(&clean_host);
+                if parsed.protocol != RemoteProtocol::LocalOrOther
+                    && let Some(host) = parsed.host
+                {
+                    clean_host = host;
+                    if let Some(user) = parsed.user {
+                        self.import_form
+                            .set_field("user", |v| &v.user, |v| &mut v.user, user);
+                    }
+                }
+                self.import_auto.host_name_edited = !clean_host.trim().is_empty();
                 self.import_form.set_field(
                     "host_name",
                     |v| &v.host_name,
                     |v| &mut v.host_name,
-                    val,
+                    clean_host,
                 );
                 ShouldRender::Yes
             }
@@ -4101,6 +4601,7 @@ impl Component for NyshApp {
                 };
                 let suggested = suggest_alias_from_key_path(&key.key_path);
                 self.import_form.reset();
+                self.import_auto = ImportAutoFlags::default();
                 self.import_form.set_field(
                     "alias",
                     |v| &v.alias,
@@ -4113,6 +4614,16 @@ impl Component for NyshApp {
                     |v| &mut v.key_path,
                     key.key_path.clone(),
                 );
+                if let Some(host) = infer_host_name_from_hint(&suggested)
+                    .or_else(|| infer_host_name_from_hint(&key.key_path))
+                {
+                    self.import_form.set_field(
+                        "host_name",
+                        |v| &v.host_name,
+                        |v| &mut v.host_name,
+                        host.to_string(),
+                    );
+                }
                 let _ = self.router.push(NyshRoute::Import);
                 self.status.route.set(*self.router.current());
                 self.status_message = SharedStr::from(format!(
@@ -4143,6 +4654,10 @@ impl Component for NyshApp {
             }
             NyshMsg::OpenPalette => {
                 self.open_command_palette(ctx);
+                ShouldRender::Yes
+            }
+            NyshMsg::SetStatusMessage(msg) => {
+                self.status_message = SharedStr::from(msg);
                 ShouldRender::Yes
             }
             NyshMsg::ToggleTheme => {
@@ -4213,12 +4728,13 @@ impl Component for NyshApp {
             ],
             NyshRoute::Create | NyshRoute::Import | NyshRoute::Profile => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
+                KeyHint::new("[Ctrl+C/V]", "Copy/Paste"),
                 KeyHint::new("[Ctrl+S]", "Submit"),
                 KeyHint::new("[Esc]", "Cancel"),
-                KeyHint::new("[Ctrl+T]", "Theme"),
             ],
             NyshRoute::AddRemote => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
+                KeyHint::new("[Ctrl+C/V]", "Copy/Paste"),
                 KeyHint::new("[Ctrl+S/Enter]", "Add Remote"),
                 KeyHint::new("[Esc]", "Cancel"),
             ],
@@ -4228,6 +4744,7 @@ impl Component for NyshApp {
             ],
             NyshRoute::Clone => vec![
                 KeyHint::new("[Tab/↑↓]", "Field"),
+                KeyHint::new("[Ctrl+C/V]", "Copy/Paste"),
                 KeyHint::new("[Ctrl+S/Enter]", "Clone"),
                 KeyHint::new("[Esc]", "Cancel"),
             ],
@@ -4299,6 +4816,7 @@ pub struct NyshTuiDriver {
     pub runtime: Runtime,
     /// Root [`NodeId`] of the mounted [`NyshApp`] component.
     pub root: NodeId,
+    app_ctx: Arc<AppContext>,
     status: NyshAppStatus,
     clone_tracker: Option<CloneProgressTracker>,
     last_progress_rev: u64,
@@ -4331,7 +4849,7 @@ impl NyshTuiDriver {
             .unwrap_or_default();
 
         let mut runtime = Runtime::new()
-            .with_app_context(app_ctx)
+            .with_app_context(app_ctx.clone())
             .with_theme(initial_theme.to_theme(&config));
 
         let status = NyshAppStatus::default();
@@ -4350,6 +4868,7 @@ impl NyshTuiDriver {
         let mut driver = Self {
             runtime,
             root,
+            app_ctx,
             status,
             clone_tracker,
             last_progress_rev: 0,
@@ -4437,12 +4956,148 @@ impl NyshTuiDriver {
         }
     }
 
+    /// Handles `Ctrl+C` (copy), `Ctrl+X` (cut), and `Ctrl+V` (paste) while a `TextInput`
+    /// holds keyboard focus (including inside overlays such as `CommandPalette`).
+    fn try_handle_text_clipboard(&mut self, key_ev: &KeyEvent) -> bool {
+        let ctrl = key_ev.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key_ev.modifiers.contains(KeyModifiers::ALT);
+        if !ctrl || alt {
+            return false;
+        }
+        let Some(focused_id) = self.runtime.active_focus() else {
+            return false;
+        };
+        if !nyrui::core::events::is_editing_text(&self.runtime.arena, Some(focused_id)) {
+            return false;
+        }
+
+        match key_ev.code {
+            KeyCode::Char('v' | 'V') => {
+                match system_clipboard_get(Some(&self.app_ctx)) {
+                    Ok(text) => {
+                        if !text.is_empty() {
+                            let paste_ev = UiEvent::Paste(text);
+                            let _ = self.runtime.handle_event(self.root, &paste_ev);
+                            self.runtime.flush();
+                            self.ensure_focus();
+                        }
+                    }
+                    Err(err) => {
+                        self.send_msg(NyshMsg::SetStatusMessage(format!(
+                            "Clipboard paste failed: {err}"
+                        )));
+                    }
+                }
+                true
+            }
+            KeyCode::Char('c' | 'C') => {
+                let Some(node) = self.runtime.arena.get(focused_id) else {
+                    return true;
+                };
+                if node.key == NodeKey::Explicit(Key::from("field-passphrase")) {
+                    self.send_msg(NyshMsg::SetStatusMessage(String::from(
+                        "Cannot copy masked passphrase field",
+                    )));
+                    return true;
+                }
+                let text = node
+                    .instance
+                    .as_deref()
+                    .and_then(|inst| inst.as_any().downcast_ref::<TextInputComponent>())
+                    .and_then(|input| {
+                        input.selected_text().or_else(|| {
+                            let full = input.value();
+                            (!full.is_empty()).then_some(full)
+                        })
+                    });
+                if let Some(to_copy) = text {
+                    match system_clipboard_set(Some(&self.app_ctx), &to_copy) {
+                        Ok(()) => {
+                            self.send_msg(NyshMsg::SetStatusMessage(String::from(
+                                "Copied input text to clipboard",
+                            )));
+                        }
+                        Err(err) => {
+                            self.send_msg(NyshMsg::SetStatusMessage(format!(
+                                "Clipboard copy failed: {err}"
+                            )));
+                        }
+                    }
+                }
+                true
+            }
+            KeyCode::Char('x' | 'X') => {
+                let Some(node) = self.runtime.arena.get(focused_id) else {
+                    return true;
+                };
+                if node.key == NodeKey::Explicit(Key::from("field-passphrase")) {
+                    self.send_msg(NyshMsg::SetStatusMessage(String::from(
+                        "Cannot cut masked passphrase field",
+                    )));
+                    return true;
+                }
+                let extracted = node
+                    .instance
+                    .as_deref()
+                    .and_then(|inst| inst.as_any().downcast_ref::<TextInputComponent>())
+                    .and_then(|input| match input.selected_text() {
+                        Some(sel) => Some((sel, true)),
+                        None => {
+                            let full = input.value();
+                            (!full.is_empty()).then_some((full, false))
+                        }
+                    });
+                if let Some((to_copy, had_selection)) = extracted {
+                    match system_clipboard_set(Some(&self.app_ctx), &to_copy) {
+                        Ok(()) => {
+                            if had_selection {
+                                let bs = UiEvent::key(KeyEvent::new(
+                                    KeyCode::Backspace,
+                                    KeyModifiers::NONE,
+                                ));
+                                let _ = self.runtime.handle_event(self.root, &bs);
+                                self.runtime.flush();
+                            } else {
+                                self.runtime.send_message(focused_id, TextInputMsg::Clear);
+                                self.runtime.flush();
+                            }
+                            self.send_msg(NyshMsg::SetStatusMessage(String::from(
+                                "Cut input text to clipboard",
+                            )));
+                        }
+                        Err(err) => {
+                            self.send_msg(NyshMsg::SetStatusMessage(format!(
+                                "Clipboard cut failed: {err}"
+                            )));
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Routes a [`UiEvent`] through active overlays, scoped [`Keymap`], or widget tree.
     pub fn dispatch_event(&mut self, event: &UiEvent) {
         if let UiEvent::Key(key_ev) = event
             && matches!(key_ev.kind, nyrui::core::events::KeyEventKind::Release)
         {
             return;
+        }
+
+        if let UiEvent::Key(key_ev) = event {
+            if self.status.clone_in_progress()
+                && key_ev.modifiers.contains(KeyModifiers::CONTROL)
+                && !key_ev.modifiers.contains(KeyModifiers::ALT)
+                && matches!(key_ev.code, KeyCode::Char('c' | 'C'))
+            {
+                self.send_msg(NyshMsg::Quit);
+                return;
+            }
+            if self.try_handle_text_clipboard(key_ev) {
+                return;
+            }
         }
 
         if !self.runtime.overlays.is_empty() {
@@ -4598,6 +5253,21 @@ impl NyshTuiDriver {
     }
 }
 
+struct BracketedPasteGuard;
+
+impl BracketedPasteGuard {
+    fn enter() -> Self {
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
+        Self
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+    }
+}
+
 /// Interactive terminal entrypoint wired into [`Application::tui_runner`].
 pub async fn run_interactive_tui(
     config: AppConfig,
@@ -4605,6 +5275,7 @@ pub async fn run_interactive_tui(
 ) -> Result<ExitCode, AppError> {
     let guard = TerminalGuard::enter()
         .map_err(|err| AppError::external(format!("failed to enter raw terminal mode: {err}")))?;
+    let _paste_guard = BracketedPasteGuard::enter();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|err| AppError::external(format!("failed to initialize terminal: {err}")))?;

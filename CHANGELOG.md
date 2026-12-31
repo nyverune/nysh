@@ -5,6 +5,18 @@ All notable changes to **Nysh** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] — 2026-12-30
+
+### Added
+- **Smart automatic metadata extraction across TUI & CLI**:
+  - Entering or pasting a Git remote URL (e.g. `git@ejemplo:nyverune/nyscope.git`) into the **Clone** or **Add Remote** forms automatically extracts and fills the **SSH Identity Alias** (only when it matches a valid configured alias in `~/.ssh/config`), **owner**, **repository name**, **destination folder**, and local **Git authorship** (`user.name`/`user.email`).
+  - Also supports owner/hostname fallback matching for HTTPS/raw-host URLs, full pasted `git clone ...` / `git remote add ...` commands, browser forge URLs (`/tree/...`, `/blob/...`, `/-/...`), and positional URLs on `nysh remote <url>`.
+  - **Create** and **Import** forms auto-infer `HostName` (`gitlab.com`, `bitbucket.org`, `codeberg.org`, `git.sr.ht`, `github.com`), suggest aliases from email/key paths, and inspect `<key>.pub` metadata live.
+- **Native `Ctrl+C` / `Ctrl+V` / `Ctrl+X` copy/paste & bracketed paste in the TUI**:
+  - Copy (`Ctrl+C`), cut (`Ctrl+X`), and paste (`Ctrl+V`) work directly inside all `TextInput` fields (forms, live `/` filter, and `CommandPalette`) without requiring `Shift` (passphrase fields are protected from copy/cut).
+  - `Ctrl+C` copies the selected public key on **Identities** and the selected remote URL on **Repo**; `Ctrl+Q` force-quits (while `Ctrl+C` still cancels an active `git clone`).
+  - Enabled terminal bracketed paste (`EnableBracketedPaste` / `DisableBracketedPaste`) in interactive TUI mode.
+
 ## [0.3.3] — 2026-12-27
 
 ### Changed

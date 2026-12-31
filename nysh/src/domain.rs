@@ -1639,15 +1639,131 @@ pub fn suggest_alias_from_key_path(key_path: &str) -> String {
 
     if trimmed.is_empty() || matches!(trimmed, "ed25519" | "rsa" | "ecdsa" | "ed25519-sk") {
         String::from("github-personal")
-    } else if trimmed.starts_with("github-")
-        || trimmed.starts_with("gitlab-")
-        || trimmed.starts_with("bitbucket-")
-        || trimmed.starts_with("codeberg-")
-    {
+    } else if let Some((provider, rest)) = [
+        ("github", "github"),
+        ("gitlab", "gitlab"),
+        ("bitbucket", "bitbucket"),
+        ("codeberg", "codeberg"),
+        ("sourcehut", "srht"),
+        ("srht", "srht"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, canonical)| {
+        trimmed
+            .strip_prefix(&format!("{prefix}-"))
+            .or_else(|| trimmed.strip_prefix(&format!("{prefix}_")))
+            .filter(|r| !r.is_empty())
+            .map(|r| (canonical, r))
+    }) {
+        format!("{provider}-{rest}")
+    } else if matches!(
+        trimmed,
+        "github" | "gitlab" | "bitbucket" | "codeberg" | "srht" | "sourcehut"
+    ) {
         trimmed.to_string()
     } else {
         format!("github-{trimmed}")
     }
+}
+
+/// Infers a well-known Git hosting `HostName` from an alias, key path, or hint string
+/// (e.g. `"gitlab-work"` -> `Some("gitlab.com")`, `"~/.ssh/id_ed25519_bitbucket_org"` -> `Some("bitbucket.org")`).
+#[must_use]
+pub fn infer_host_name_from_hint(hint: &str) -> Option<&'static str> {
+    let lower = hint.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let has_token = |needle: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|seg| seg == needle)
+    };
+    if has_token("gitlab") {
+        Some("gitlab.com")
+    } else if has_token("bitbucket") {
+        Some("bitbucket.org")
+    } else if has_token("codeberg") {
+        Some("codeberg.org")
+    } else if has_token("sourcehut") || has_token("srht") {
+        Some("git.sr.ht")
+    } else if has_token("github") {
+        Some("github.com")
+    } else {
+        None
+    }
+}
+
+/// Suggests an SSH `Host` alias from an email address and target `host_name`
+/// (e.g. `"dev@company.com"` + `"gitlab.com"` -> `Some("gitlab-dev")`).
+#[must_use]
+pub fn suggest_alias_from_email(email: &str, host_name: &str) -> Option<String> {
+    let trimmed = email.trim();
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || !domain.contains('.') {
+        return None;
+    }
+    let clean_local: String = local
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean_local = clean_local.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+    if clean_local.is_empty() {
+        return None;
+    }
+
+    let host_lower = host_name.trim().to_ascii_lowercase();
+    let prefix = if host_lower.contains("gitlab") {
+        "gitlab"
+    } else if host_lower.contains("bitbucket") {
+        "bitbucket"
+    } else if host_lower.contains("codeberg") {
+        "codeberg"
+    } else if host_lower.contains("sr.ht") || host_lower.contains("sourcehut") {
+        "srht"
+    } else {
+        "github"
+    };
+    Some(format!("{prefix}-{clean_local}"))
+}
+
+/// Inspects an existing SSH private key path on disk (checking `<key_path>.pub`) and returns
+/// its detected `(Algorithm, optional email comment)` when available.
+#[must_use]
+pub fn inspect_key_file_hint(
+    key_path: &str,
+    ssh_dir: &Path,
+) -> Option<(Algorithm, Option<String>)> {
+    let trimmed = key_path
+        .trim()
+        .strip_suffix(".pub")
+        .unwrap_or(key_path.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_identity_path(trimmed, ssh_dir);
+    let (pub_content, algo) = read_public_key(&expanded);
+    if pub_content.is_empty() {
+        return None;
+    }
+    let mut parts = pub_content.split_whitespace();
+    let _ = parts.next();
+    let _ = parts.next();
+    let email = parts.find_map(|token| {
+        let candidate = token.trim_matches(|c| matches!(c, '<' | '>' | ',' | ';'));
+        if candidate.contains('@') && candidate.contains('.') && !candidate.starts_with('@') {
+            Some(candidate.to_string())
+        } else {
+            None
+        }
+    });
+    Some((algo, email))
 }
 
 /// Formats a helpful "alias not found" message with closest-match ("Did you mean ...?") or

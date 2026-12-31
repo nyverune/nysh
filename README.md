@@ -104,7 +104,7 @@ Or download an archive directly from [GitHub Releases](https://github.com/nyveru
 
 ```bash
 sha256sum -c checksums.txt --ignore-missing
-tar -xzf nysh-v0.3.3-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf nysh-v0.3.4-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ### From Source
