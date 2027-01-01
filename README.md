@@ -1,14 +1,21 @@
-# Nysh
+<h1 align="center">Nysh</h1>
 
-**SSH identity manager for GitHub, built for the terminal with [Nyrui](https://github.com/nyverune/nyrui).**
-
-<p align="left">
-  <a href="https://github.com/nyverune/nysh/actions/workflows/ci.yml"><img src="https://github.com/nyverune/nysh/actions/workflows/ci.yml/badge.svg" alt="CI Status" height="28" /></a>
-  <a href="https://github.com/nyverune/nyrui"><img src="https://raw.githubusercontent.com/nyverune/nyrui/main/assets/badges/built-with-nyrui.svg" alt="Built with Nyrui" /></a>
-  <a href="https://github.com/nyverune/brand"><img src="https://raw.githubusercontent.com/nyverune/brand/main/assets/badges/ecosystem-nyverune.svg" alt="Ecosystem: Nyverune" /></a>
+<p align="center">
+  <strong>SSH identity &amp; Git repository manager for GitHub and Git hosts, built for the terminal with <a href="https://github.com/nyverune/nyrui"><code>nyrui</code></a></strong>
 </p>
 
-Nysh is a dual-interface (**CLI + interactive TUI**) terminal application for managing multiple SSH identities used with GitHub and Git hosts. Built as the flagship reference application for **[`nyrui`](https://crates.io/crates/nyrui)**, it shares a single typed `#[action]` layer across both interfaces.
+<p align="center">
+  <a href="https://github.com/nyverune/nysh/actions/workflows/ci.yml"><img src="https://github.com/nyverune/nysh/actions/workflows/ci.yml/badge.svg" alt="CI Status" height="28" /></a>
+  <a href="https://crates.io/crates/nysh"><img src="https://img.shields.io/crates/v/nysh?style=for-the-badge&color=A855F7&labelColor=181224" alt="crates.io" height="28" /></a>
+  <a href="https://github.com/nyverune/nyrui"><img src="https://raw.githubusercontent.com/nyverune/nyrui/main/assets/badges/built-with-nyrui.svg" alt="Built with Nyrui" height="28" /></a>
+  <a href="https://github.com/nyverune/brand"><img src="https://raw.githubusercontent.com/nyverune/brand/main/assets/badges/ecosystem-nyverune.svg" alt="Ecosystem: Nyverune" height="28" /></a>
+  <a href="nysh/Cargo.toml"><img src="https://raw.githubusercontent.com/nyverune/nyrui/main/assets/badges/rust-1.85.svg" alt="Rust 1.85+ Edition 2024" height="28" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-A855F7?style=for-the-badge" alt="MIT License" height="28" /></a>
+</p>
+
+---
+
+Nysh is a dual-interface (**CLI + interactive TUI**) terminal application for managing multiple SSH identities used with GitHub and Git hosts. Built as the flagship reference application for **[`nyrui`](https://crates.io/crates/nyrui)**, it shares a single typed `#[action]` layer across both interfaces and integrates natively with [**`nyverune/nyvim`**](https://github.com/nyverune/nyvim) for live repo identity badges, assignment pickers, and diagnostics inside Neovim.
 
 ## Problem
 
@@ -333,6 +340,21 @@ Contributions, bug reports, and feature suggestions are welcome.
 Before implementing a major feature, open an issue to discuss the use case and proposed behavior.
 
 Never include private keys, access tokens, passwords, or other credentials in issues, pull requests, logs, or screenshots.
+
+---
+
+## Nyverune Ecosystem
+
+| Repository | Role |
+| :--- | :--- |
+| [**`nyverune/brand`**](https://github.com/nyverune/brand) | Official visual identity, 14 TrueColor/ANSI tokens & UI guidelines |
+| [**`nyverune/nyrui`**](https://github.com/nyverune/nyrui) | Declarative Rust TUI & dual-interface CLI framework |
+| [**`nyverune/nyscope`**](https://github.com/nyverune/nyscope) | Lightweight source code size & hotspot analyzer built with Nyrui |
+| [**`nyverune/nyvim`**](https://github.com/nyverune/nyvim) | AI-native Neovim distribution integrating `agy`, `nyscope`, `nysh`, and LazyGit |
+| [**`nyverune/dotfiles`**](https://github.com/nyverune/dotfiles) | Arch Linux + Hyprland + Quickshell Wayland desktop environment |
+| [**`nyverune/nyverune-corne`**](https://github.com/nyverune/nyverune-corne) | Custom 42-key Corne (crkbd) QMK firmware, combos, OLED & SVG diagrams |
+
+---
 
 ## License
 
