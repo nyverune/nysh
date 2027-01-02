@@ -2513,7 +2513,12 @@ async fn tui_loads_initial_theme_and_default_key_type_from_config_and_persists_t
 
     assert_eq!(driver.theme_mode(), ThemeMode::Light);
 
-    // Pressing Ctrl+T switches theme to Nyverune and persists it to config.toml
+    // Pressing Ctrl+T cycles Light -> Terminal -> Nyverune and persists cleanly
+    driver.dispatch_event(&key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert_eq!(driver.theme_mode(), ThemeMode::Terminal);
+    let persisted = load_config_from(&cfg_path);
+    assert_eq!(persisted.appearance.theme, "terminal");
+
     driver.dispatch_event(&key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
     assert_eq!(driver.theme_mode(), ThemeMode::Nyverune);
     let persisted = load_config_from(&cfg_path);

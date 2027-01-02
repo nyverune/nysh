@@ -1,0 +1,27 @@
+# NyScope configuration for Nysh
+
+[thresholds]
+threshold_metric = "code"
+warn_lines = 450
+max_lines = 900
+warn_bytes = "35KB"
+max_bytes = "75KB"
+
+[filters]
+respect_gitignore = true
+exclude = ["nysh/target/**", "nysh/Cargo.lock"]
+
+[[overrides]]
+glob = "**/tests/**"
+warn_lines = 4000
+max_lines = 5000
+
+[[overrides]]
+glob = "nysh/src/**"
+warn_lines = 5500
+max_lines = 6500
+
+[[overrides]]
+languages = ["markdown"]
+warn_lines = 600
+max_lines = 1000

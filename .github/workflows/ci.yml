@@ -18,6 +18,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  nyscope:
+    name: nyscope
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: NyScope Code-Size Gate
+        uses: nyverune/nyscope@v0.2.1
+        with:
+          strict: true
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest

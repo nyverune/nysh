@@ -5,6 +5,13 @@ All notable changes to **Nysh** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2027-01-02
+
+### Added
+- **Terminal-first theming (`nyrui v0.4.0`)**: supports `[appearance].theme = "terminal"` (generator-agnostic native terminal theme with automatic fallback to Nyverune) alongside `"nyverune"` and `"light"`, cycling `Terminal -> Nyverune -> Light` via `Ctrl+T` and persisting to global `nyverune.toml`.
+- **Unified `~/.config/.nyverune/` meta-configuration & legacy migration**: reads `~/.config/.nyverune/nysh.toml` merged with global `~/.config/.nyverune/nyverune.toml` (global rules take priority by default), and prompts interactively via `nyrui` to move legacy `~/.config/nysh/config.toml` files without blocking headless/piped invocations.
+- **CI code-size gate**: added `.nyscope.toml` and `nyverune/nyscope` CI validation.
+
 ## [0.3.4] — 2026-12-30
 
 ### Added

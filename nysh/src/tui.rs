@@ -121,10 +121,12 @@ impl Routable for NyshRoute {
     }
 }
 
-/// Active theme mode toggled at runtime via `Signal<Theme>`.
+/// Active theme mode cycled at runtime via `Signal<Theme>`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum ThemeMode {
-    /// Default Nyverune obsidian theme (customizable via `config.toml`).
+    /// Inherit the terminal emulator's active theme first, falling back to Nyverune.
+    Terminal,
+    /// Default Nyverune obsidian theme (customizable via `nyverune.toml` / `nysh.toml`).
     #[default]
     Nyverune,
     /// Built-in high-contrast light theme.
@@ -136,50 +138,56 @@ impl ThemeMode {
     #[inline]
     #[must_use]
     pub fn from_config(config: &AppConfig) -> Self {
-        if config.appearance.is_light() {
-            Self::Light
-        } else {
-            Self::Nyverune
+        match config.appearance.resolved_mode() {
+            nyrui::prelude::ThemeMode::Terminal => Self::Terminal,
+            nyrui::prelude::ThemeMode::Nyverune => Self::Nyverune,
+            nyrui::prelude::ThemeMode::Light => Self::Light,
         }
     }
 
-    /// Returns the toggled [`ThemeMode`].
+    /// Returns the next [`ThemeMode`] (`Terminal -> Nyverune -> Light -> Terminal`).
     #[inline]
     #[must_use]
     pub const fn toggled(self) -> Self {
         match self {
+            Self::Terminal => Self::Nyverune,
             Self::Nyverune => Self::Light,
-            Self::Light => Self::Nyverune,
+            Self::Light => Self::Terminal,
+        }
+    }
+
+    /// Converts to [`nyrui::prelude::ThemeMode`].
+    #[inline]
+    #[must_use]
+    pub const fn as_nyrui_mode(self) -> nyrui::prelude::ThemeMode {
+        match self {
+            Self::Terminal => nyrui::prelude::ThemeMode::Terminal,
+            Self::Nyverune => nyrui::prelude::ThemeMode::Nyverune,
+            Self::Light => nyrui::prelude::ThemeMode::Light,
         }
     }
 
     /// Resolves this mode into a [`Theme`].
     #[must_use]
     pub fn to_theme(self, config: &AppConfig) -> Theme {
-        match self {
-            Self::Nyverune => config.theme.to_nyrui_theme(),
-            Self::Light => Theme::light(),
-        }
+        let settings = config
+            .appearance
+            .to_appearance_settings(self.as_nyrui_mode());
+        settings.resolve_theme(config.theme.to_nyrui_theme())
     }
 
     /// Concise theme label displayed in the header and status bar.
     #[inline]
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Nyverune => "Nyverune",
-            Self::Light => "Light",
-        }
+        self.as_nyrui_mode().label()
     }
 
-    /// Lowercase preset identifier stored under `[appearance].theme` in `config.toml`.
+    /// Lowercase preset identifier stored under `[appearance].theme`.
     #[inline]
     #[must_use]
     pub const fn config_value(self) -> &'static str {
-        match self {
-            Self::Nyverune => "nyverune",
-            Self::Light => "light",
-        }
+        self.as_nyrui_mode().config_value()
     }
 }
 
@@ -592,15 +600,11 @@ impl Component for ModalButtonComponent {
     fn render(&self, props: &Self::Props, ctx: &RenderContext<Self>) -> UiNode {
         let theme = ctx.theme();
         let style = if self.focused {
-            let bg = if props.danger {
-                theme.palette.danger
+            if props.danger {
+                theme.components.button_danger
             } else {
-                theme.palette.accent
-            };
-            Style::default()
-                .fg(theme.palette.bg_primary)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD)
+                theme.components.button_primary
+            }
         } else if props.danger {
             Style::default().fg(theme.palette.danger)
         } else {
@@ -4665,9 +4669,7 @@ impl Component for NyshApp {
                 self.status.theme_mode.set(self.theme_mode);
                 if let Some(app_ctx) = ctx.app_context()
                     && let Some(store) = app_ctx.service::<ConfigStore>()
-                    && let Ok(updated) = store.update_and_save(|cfg| {
-                        cfg.appearance.theme = self.theme_mode.config_value().to_string();
-                    })
+                    && let Ok(updated) = store.save_theme(self.theme_mode.config_value())
                 {
                     self.config = updated;
                 }

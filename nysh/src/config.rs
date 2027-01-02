@@ -2,8 +2,10 @@
 //! Git authorship profiles, default SSH identity persistence, configuration validation,
 //! and Nyverune theme palette mapping for **Nysh**.
 
-use directories::ProjectDirs;
-use nyrui::prelude::{AppError, CliOutput, SemanticPalette, Theme};
+use nyrui::prelude::{
+    AppError, AppearanceSettings, CliOutput, ConfigLoader, FallbackTheme, SemanticPalette, Theme,
+    ThemeMode as NyruiThemeMode, default_ecosystem_meta_path, save_theme_to_toml,
+};
 use nyrui::ratatui::style::Color;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -204,12 +206,21 @@ impl ThemePalette {
     }
 }
 
-/// Appearance preferences stored under `[appearance]` in `config.toml`.
+/// Appearance preferences stored under `[appearance]` in `nyverune.toml` or `nysh.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearanceConfig {
-    /// Active TUI theme mode (`"nyverune"` or `"light"`).
+    /// Active TUI theme mode (`"terminal"`, `"nyverune"`, or `"light"`).
     #[serde(default = "default_theme_name")]
     pub theme: String,
+    /// Fallback theme used when `theme = "terminal"` finds no terminal theme (`"nyverune"` or `"light"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// Optional border preset (`"rounded"`, `"plain"`, `"double"`, `"thick"`, `"ascii"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borders: Option<String>,
+    /// Optional generator-agnostic palette file path (TOML, JSON, or 16-line hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_file: Option<String>,
 }
 
 fn default_theme_name() -> String {
@@ -220,6 +231,9 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme: default_theme_name(),
+            fallback: None,
+            borders: None,
+            palette_file: None,
         }
     }
 }
@@ -229,22 +243,44 @@ impl AppearanceConfig {
     #[inline]
     #[must_use]
     pub fn is_light(&self) -> bool {
-        self.theme.trim().eq_ignore_ascii_case("light")
+        self.resolved_mode() == NyruiThemeMode::Light
     }
 
-    /// Returns `true` when the configured theme name is a supported preset (`"nyverune"` or `"light"`).
+    /// Returns the parsed [`NyruiThemeMode`] (`Terminal`, `Nyverune`, or `Light`).
+    #[inline]
+    #[must_use]
+    pub fn resolved_mode(&self) -> NyruiThemeMode {
+        NyruiThemeMode::from_str_lossy(&self.theme)
+    }
+
+    /// Converts this section into [`AppearanceSettings`] for `nyrui` theme resolution.
+    #[must_use]
+    pub fn to_appearance_settings(&self, mode: NyruiThemeMode) -> AppearanceSettings {
+        let fallback = self
+            .fallback
+            .as_deref()
+            .and_then(FallbackTheme::parse)
+            .unwrap_or(FallbackTheme::Nyverune);
+        AppearanceSettings {
+            theme: mode,
+            fallback,
+            borders: self.borders.clone(),
+            palette_file: self.palette_file.clone(),
+        }
+    }
+
+    /// Returns `true` when the configured theme name is supported (`"terminal"`, `"auto"`, `"nyverune"`, `"dark"`, `"light"`).
     #[inline]
     #[must_use]
     pub fn is_valid_theme_name(&self) -> bool {
-        let lower = self.theme.trim().to_ascii_lowercase();
-        matches!(lower.as_str(), "nyverune" | "light")
+        NyruiThemeMode::parse(&self.theme).is_some()
     }
 
-    /// Returns the canonical lowercase preset name (`"nyverune"` or `"light"`).
+    /// Returns the canonical lowercase preset name (`"terminal"`, `"nyverune"`, or `"light"`).
     #[inline]
     #[must_use]
     pub fn normalized_theme_name(&self) -> &'static str {
-        if self.is_light() { "light" } else { "nyverune" }
+        self.resolved_mode().config_value()
     }
 }
 
@@ -344,7 +380,7 @@ pub fn default_ssh_config_path() -> String {
         .into_owned()
 }
 
-/// Returns the default user `~/.config/nysh/config.toml` path (honoring `NYSH_CONFIG` when set).
+/// Returns the canonical `~/.config/.nyverune/nysh.toml` path (honoring `NYSH_CONFIG` when set).
 #[must_use]
 pub fn default_config_file_path() -> PathBuf {
     if let Ok(override_path) = env::var(ENV_CONFIG_PATH) {
@@ -353,9 +389,7 @@ pub fn default_config_file_path() -> PathBuf {
             return expand_tilde(trimmed);
         }
     }
-    ProjectDirs::from("com", "nyverune", "nysh")
-        .map(|dirs| dirs.config_dir().join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from(".config/nysh/config.toml"))
+    ConfigLoader::new("nysh").default_global_path()
 }
 
 /// Top-level Nysh user configuration (`config.toml`).
@@ -382,6 +416,9 @@ pub struct AppConfig {
     /// Filesystem path where this config is persisted.
     #[serde(skip)]
     pub config_path: PathBuf,
+    /// Resolved path of `~/.config/.nyverune/nyverune.toml` if loaded from ecosystem config.
+    #[serde(skip)]
+    pub ecosystem_path: Option<PathBuf>,
     /// Package version string.
     #[serde(skip)]
     pub version: String,
@@ -397,6 +434,7 @@ impl Default for AppConfig {
             ssh: SshConfigSection::default(),
             identities: BTreeMap::new(),
             config_path: default_config_file_path(),
+            ecosystem_path: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -584,11 +622,43 @@ pub fn load_config_from(config_path: impl AsRef<Path>) -> AppConfig {
     config
 }
 
-/// Loads `~/.config/nysh/config.toml` (or `$NYSH_CONFIG`) when present, falling back cleanly
-/// to defaults.
+/// Loads `~/.config/.nyverune/nysh.toml` merged with global `~/.config/.nyverune/nyverune.toml`
+/// (or `$NYSH_CONFIG`), prompting interactively via `nyrui` if a legacy `~/.config/nysh/config.toml`
+/// needs migration.
 #[must_use]
 pub fn load_config() -> AppConfig {
-    load_config_from(default_config_file_path())
+    let loader = ConfigLoader::new("nysh")
+        .env_var(ENV_CONFIG_PATH)
+        .search_project_dir(false);
+
+    let _ = loader.prompt_legacy_migration();
+
+    match loader.load::<AppConfig>() {
+        Ok(loaded) => {
+            let mut config = loaded.value;
+            config.config_path = loaded
+                .explicit_path
+                .or(loaded.global_path)
+                .or(loaded.legacy_global_path)
+                .unwrap_or_else(|| loader.default_global_path());
+            config.ecosystem_path = loaded.ecosystem_path;
+            if config.ssh_config.trim().is_empty() {
+                config.ssh_config = config
+                    .resolved_ssh_dir()
+                    .join("config")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            config
+        }
+        Err(err) => {
+            eprintln!("Config load error: {err}. Using defaults.");
+            AppConfig {
+                config_path: default_config_file_path(),
+                ..AppConfig::default()
+            }
+        }
+    }
 }
 
 /// Renders a well-documented, user-editable starter `config.toml` populated from `config`.
@@ -614,7 +684,8 @@ pub fn render_starter_config_toml(config: &AppConfig) -> String {
         toml_quote(&config.ssh_config)
     ));
     out.push_str("[appearance]\n");
-    out.push_str("# Built-in presets: \"nyverune\" (dark) or \"light\"\n");
+    out.push_str("# Built-in modes: \"terminal\" (terminal theme + fallback), \"nyverune\" (dark), or \"light\"\n");
+    out.push_str("# Shared ecosystem defaults live in ~/.config/.nyverune/nyverune.toml\n");
     out.push_str(&format!("theme = {}\n\n", toml_quote(theme)));
     out.push_str("[ssh]\n");
     out.push_str(
@@ -740,9 +811,12 @@ pub fn save_config(config: &AppConfig) -> Result<(), AppError> {
 /// Structured output returned by `nysh config`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ConfigView {
-    /// Path to `config.toml`.
+    /// Path to `nysh.toml` (or explicit override).
     pub config_path: String,
-    /// Whether `config.toml` currently exists on disk.
+    /// Path to global `~/.config/.nyverune/nyverune.toml` when loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem_path: Option<String>,
+    /// Whether `nysh.toml` currently exists on disk.
     pub exists: bool,
     /// Whether a starter file was newly initialized or overwritten.
     pub initialized: bool,
@@ -766,6 +840,9 @@ pub struct ConfigView {
 
 impl CliOutput for ConfigView {
     fn write_table(&self, writer: &mut dyn io::Write) -> io::Result<()> {
+        if let Some(eco) = &self.ecosystem_path {
+            writeln!(writer, "Ecosystem:\t{eco}")?;
+        }
         writeln!(writer, "Config Path:\t{}", self.config_path)?;
         writeln!(
             writer,
@@ -845,7 +922,7 @@ impl ConfigStore {
             .map_err(|_| AppError::external("config store lock poisoned"))
     }
 
-    /// Mutates the stored [`AppConfig`] and persists it atomically to `config.toml`.
+    /// Mutates the stored [`AppConfig`] and persists it atomically to `nysh.toml`.
     pub fn update_and_save<F>(&self, f: F) -> Result<AppConfig, AppError>
     where
         F: FnOnce(&mut AppConfig),
@@ -856,6 +933,28 @@ impl ConfigStore {
             .map_err(|_| AppError::external("config store lock poisoned"))?;
         f(&mut guard);
         save_config(&guard)?;
+        Ok(guard.clone())
+    }
+
+    /// Updates `[appearance].theme` and persists to global `nyverune.toml` when operating in
+    /// ecosystem mode (or to `config_path` when using an isolated/explicit config file).
+    pub fn save_theme(&self, theme_name: &str) -> Result<AppConfig, AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::external("config store lock poisoned"))?;
+        guard.appearance.theme = theme_name.to_string();
+        if let Some(eco_path) = guard.ecosystem_path.clone() {
+            save_theme_to_toml(&eco_path, theme_name)
+                .map_err(|err| AppError::external(err.to_string()))?;
+        } else if guard.config_path == default_config_file_path() {
+            let meta = default_ecosystem_meta_path();
+            save_theme_to_toml(&meta, theme_name)
+                .map_err(|err| AppError::external(err.to_string()))?;
+            guard.ecosystem_path = Some(meta);
+        } else {
+            save_config(&guard)?;
+        }
         Ok(guard.clone())
     }
 }

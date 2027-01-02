@@ -160,9 +160,8 @@ pub fn validate_pubkey_identity(input: &PubkeyIdentityInput) -> Result<(), Valid
 pub fn validate_manage_config(input: &ManageConfigInput) -> Result<(), ValidationErrors> {
     let mut errors = ValidationErrors::new();
     if let Some(theme) = &input.theme {
-        let trimmed = theme.trim().to_ascii_lowercase();
-        if !matches!(trimmed.as_str(), "nyverune" | "light") {
-            errors.add("theme", "Theme must be `nyverune` or `light`");
+        if nyrui::prelude::ThemeMode::parse(theme).is_none() {
+            errors.add("theme", "Theme must be `terminal`, `nyverune`, or `light`");
         }
     }
     if let Some(key_type) = &input.key_type {
@@ -595,7 +594,7 @@ pub async fn manage_config(
     /// Validate `config.toml` syntax and references (exits non-zero when issues are found)
     #[arg(long)]
     validate: bool,
-    /// Update `[appearance].theme` (`nyverune` or `light`)
+    /// Update `[appearance].theme` (`terminal`, `nyverune`, or `light`)
     #[arg(long)]
     theme: Option<String>,
     /// Update `[ssh].key_type` default algorithm (`ed25519`, `rsa`, `ecdsa`, etc.)
@@ -671,6 +670,10 @@ pub async fn manage_config(
 
     Ok(ConfigView {
         config_path: config.config_path.display().to_string(),
+        ecosystem_path: config
+            .ecosystem_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
         exists: config.config_path.exists(),
         initialized,
         valid,
